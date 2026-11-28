@@ -1,7 +1,7 @@
 # BluedMC kernel for amethyst
 
 GKI kernel for the **Redmi Note 14 Pro+ 5G (`amethyst`)**, SM7635 "volcano" (Snapdragon 7s Gen 3).
-It's built on [TechAmethyst](https://github.com/TheTechGuy69/techamethyst-kernel) v1.2 (android14-6.1-2025-06_r17, Linux **6.1.138**, the same sublevel as stock), plus the [WildKernels](https://github.com/WildKernels/GKI_KernelSU_SUSFS) feature set and SM7635 compiler tuning.
+Since v1.4 it's built on Google's **android14-6.1-2026-09_r10** (Linux **6.1.176**) with [TechAmethyst](https://github.com/TheTechGuy69/techamethyst-kernel)'s changes, the HyperOS display-flicker fix, the [WildKernels](https://github.com/WildKernels/GKI_KernelSU_SUSFS) feature set and SM7635 compiler tuning. (v1.1–v1.3: TechAmethyst v1.2, Linux 6.1.138.)
 The KMI stays identical, so Xiaomi's prebuilt vendor modules keep loading. Every build is gated against the imports of the stock `.ko` files.
 
 > ⚠️ **Experimental.** A broken kernel means a boot loop. Keep a copy of the boot.img you run now, and an unlocked bootloader.
@@ -12,7 +12,7 @@ The KMI stays identical, so Xiaomi's prebuilt vendor modules keep loading. Every
 | Phone | Redmi Note 14 Pro+ 5G, `amethyst` |
 | SoC | SM7635 "volcano": 4× Cortex-A520 + 3× A720 + 1× prime A720 (all Armv9.2-A), Adreno 810 |
 | Stock kernel | `6.1.138-android14-11-g0c3d559bcd85` (HyperOS 3.0 vendor) |
-| BluedMC kernel | android14-6.1 GKI, Linux 6.1.138 (stock sublevel), KMI generation 11 |
+| BluedMC kernel | android14-6.1 GKI, Linux 6.1.176 (android14-6.1-2026-09_r10), KMI generation 11 |
 
 ## Features
 From TechAmethyst v1.2:
@@ -46,6 +46,12 @@ Opt-in variants (separate zips, experimental):
 About `-mtune`: the AOSP clang 17 that the 6.1 manifest pins has no Cortex-A720 model, so TechAmethyst's `-mtune=cortex-a720` was silently dropped. BluedMC v1.1 tuned for the A710 instead. Since v1.2, BluedMC builds with clang 18, which does have the A720 model. This only changes instruction scheduling, not the instruction set.
 
 ## Changelog
+**v1.4**
+- New base: android14-6.1-**2026-09_r10**, Linux **6.1.176** (38 sublevels of upstream fixes), with the HyperOS flicker fix (revert of "drm: Add valid clones check")
+- Built with **AOSP clang 20** (r547379); KCFI type hashes unchanged
+- **fq_codel** is the default queue from boot (Wi-Fi was left on pfifo_fast)
+- SukiSU Nova variant zip alongside the KernelSU-Next one
+
 **v1.3**
 - KernelSU-Next v3.4.1 → **v3.4.2** (pershoot dev-susfs 4776e7c, version 33554). Update the manager to v3.4.2 or newer.
 - SUSFS v2.3.0 → **v2.4.0** (new: priority-UID filter)
@@ -57,12 +63,10 @@ About `-mtune`: the AOSP clang 17 that the 6.1 manifest pins has no Cortex-A720 
 ## Help improve the profile
 Install the **BluedMC AutoFDO recorder** module, record a session of normal use from its WebUI, tap *Pack all for PC*, and send the `.tar.gz`. It contains only kernel code addresses and the kernel version, with no app data. Recordings from several people make the profile fit everyone's usage.
 
-## Why 6.1.138 (the stock sublevel)
-On HyperOS, Xiaomi's prebuilt display driver (`msm_drm` / `mi_disp`) makes the screen **flicker or pulse** on newer GKI sublevels, even though every module loads cleanly.
-BluedMC v1.0 (6.1.172) showed this on amethyst, and WildKernels issues #140 (amethyst, 6.1.141) and #283 (Xiaomi 14, 6.1.176) report the same; building on 6.1.138 fixes it.
-A v1.0 test build without the `perf`/`opt` commits still flickered, so the sublevel jump is the cause, not BluedMC's additions.
-**Likely cause (reported by chkndrp):** ACK commit [`ffb55ddf2685` "drm: Add valid clones check"](https://android.googlesource.com/kernel/common/+/ffb55ddf26850a8af666d9c04086ad9b34b6a8a4%5E%21/), which arrived after 6.1.138. It adds `drm_atomic_check_valid_clones()` to every atomic commit, and that function is present in our 6.1.172 tree and absent in 6.1.138. A future rebase onto a newer monthly tag (e.g. android14-6.1-2026-12) should revert it and then be device-tested for flicker.
-**Until that has been tested, BluedMC stays on 6.1.138.**
+## Newer GKI sublevels and the HyperOS flicker
+On HyperOS, Xiaomi's prebuilt display driver (`msm_drm` / `mi_disp`) makes the screen **flicker or pulse** on GKI sublevels after 6.1.138, even though every module loads cleanly. BluedMC v1.0 (6.1.172) showed this, as do WildKernels issues #140 (amethyst, 6.1.141) and #283 (Xiaomi 14, 6.1.176), so v1.1–v1.3 stayed on 6.1.138.
+The cause is ACK commit [`ffb55ddf2685` "drm: Add valid clones check"](https://android.googlesource.com/kernel/common/+/ffb55ddf26850a8af666d9c04086ad9b34b6a8a4%5E%21/) (6.1.141, from Qualcomm's concurrent-writeback series): it rejects atomic commits whose encoders aren't listed as each other's `possible_clones`, which Xiaomi's driver doesn't set up. Thanks to chkndrp for finding it.
+**v1.4 reverts it** (`patches/revert-drm-valid-clones-check.patch`) and moves to 6.1.176; tested on amethyst with no flicker.
 
 ## Installing (HyperOS)
 Releases ship **one AnyKernel3 zip**: `BluedMC-vX.Y-amethyst-*.zip`, plus `SHA256SUMS` and `config.txt`.
@@ -70,7 +74,7 @@ It only replaces the kernel `Image` in your current `boot` partition. Your Hyper
 
 You need:
 - an unlocked bootloader
-- HyperOS with the 6.1.138 GKI kernel. The stock system_dlkm and vendor modules pass the KMI gate against this kernel.
+- HyperOS 3 (stock kernel 6.1.138). The stock system_dlkm and vendor modules pass the KMI gate against BluedMC.
 - the **stock init_boot**. KernelSU-Next is built into the kernel; a Magisk/KSU-LKM-patched init_boot conflicts with it.
 - a backup of your current boot. With root (single quotes outside, so PowerShell and bash both pass `$(...)` through to the phone):
   ```
@@ -113,12 +117,15 @@ Optional `BOOT_IMG=1` also makes a fastboot boot.img. `BOOT_TEMPLATE=<boot.img o
 GitHub Actions: **Actions → Build BluedMC kernel → Run workflow**. Give it a `release_tag` to publish a pre-release.
 
 ### Making a new version
-The feature commits are produced by `scripts/bluedmc_features.sh`, starting from TechAmethyst's `v1.3` tag:
+The base is a Google monthly tag plus `patches/base-6.1.176-techamethyst-susfs.patch` (TechAmethyst v1.2's changes minus its old SUSFS, plus susfs4ksu f76b81f) and `patches/revert-drm-valid-clones-check.patch`. The feature commits are produced by `scripts/bluedmc_features.sh`:
 ```bash
-git -C $TOP/common checkout -B kernel v1.2       # TechAmethyst v1.2 (6.1.138)
-BMC_VER=v1.2 scripts/bluedmc_features.sh brand   # then build + gate after each stage
-scripts/bluedmc_features.sh misc ...              # stages: brand misc net cifs ntsync bbg bbrv3 perf opt lz4 clang18 ksun autofdo
+git -C $TOP/common fetch --depth 1 https://android.googlesource.com/kernel/common refs/tags/android14-6.1-2026-09_r10
+git -C $TOP/common checkout -B kernel FETCH_HEAD
+git -C $TOP/common am $PWD/patches/base-6.1.176-techamethyst-susfs.patch $PWD/patches/revert-drm-valid-clones-check.patch
+BMC_VER=v1.4 scripts/bluedmc_features.sh all     # brand misc net cifs ntsync bbg bbrv3 perf opt lz4 clang18 clang20 ksun fqcodel autofdo
+scripts/bluedmc_features.sh sukisu                # optional: SukiSU variant on a separate branch
 ```
+Needs `scripts/build.sh setup_clang18 setup_clang20` first. Build and gate after each stage when changing things.
 
 ### KMI gate
 `tools/kmi_gate.sh` (from TechAmethyst) checks every symbol that every stock module imports against the new `Module.symvers`.
