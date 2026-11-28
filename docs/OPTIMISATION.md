@@ -145,3 +145,15 @@ Built with clang 20 and `-march=armv9.2-a+nopauth`: the generated code is identi
 (7,023,196 instructions, same opcode histogram). The kernel is compiled with `-mgeneral-regs-only` (no
 FP/SIMD/SVE), and it already emits LSE atomics, RCpc loads and CRC32 through its own runtime-patched
 assembly, so a newer -march has nothing left to change.
+
+## Dropped: -O3 (after v1.4)
+v1.0-v1.4 added `-O3` on top of the kernel's default `-O2` (`CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE`). It is
+removed from the next build on (`opt` stage no longer adds it, `o2` stage strips it from v1.4 trees).
+- An [upstream attempt to offer -O3](https://lore.kernel.org/lkml/20220621133526.29662-1-mikoxyzzz@gmail.com/) was
+  [rejected by Linus Torvalds](https://lore.kernel.org/lkml/CA+55aFz2sNBbZyg-_i8_Ldr2e8o9dfvdSfHHuRzVtP2VMAUWPg@mail.gmail.com/):
+  -O3 has historically produced worse kernel code than -O2.
+- [Phoronix's -O3 kernel benchmarks](https://www.phoronix.com/review/linux-kernel-o3) found no measurable benefit
+  for nearly all tested programs.
+- Kernel code is branchy and cache-sensitive; -O3's extra unrolling and vectorisation mostly grows the image
+  (the kernel is built with `-mgeneral-regs-only`, so there is no SIMD to vectorise into anyway).
+  AutoFDO already makes inlining/layout decisions from real profile data, which is where the measured gain came from.
