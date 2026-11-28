@@ -13,7 +13,8 @@
 #   bbg      Baseband Guard LSM (blocks writes to critical partitions)
 #   bbrv3    TCP BBRv3 (default congestion control)
 #   perf     WildKernels performance patch set
-#   opt      -mtune=cortex-a710 -O3 (+ full LTO at build time), see stage_opt
+#   opt      -mtune=cortex-a710 (+ full LTO at build time), see stage_opt. -O2 (kernel default) since v1.5
+#   o2       remove the -O3 that older trees (v1.0-v1.4) got from the opt stage
 #   lz4      LZ4 v1.10.0 + arm64 NEON decompressor (zram/f2fs/erofs), patches/lz4-1.10.0-arm64-neon-6.1.patch
 #   clang18  build with AOSP clang r522817 (clang 18.0.1) and -mtune=cortex-a720 (device-tested 2026-11-27)
 #   fqcodel  fq_codel as the default qdisc from boot (Wi-Fi otherwise keeps pfifo_fast)
@@ -226,10 +227,10 @@ Applied: ${applied[*]}"
 #   the A720's predecessor and the closest scheduling model available. -mtune changes scheduling only.
 # - No -mcpu/-march: Armv8.3+ would let clang emit non-hint PAC instructions (retaa, ...), which is an
 #   early-boot hazard for the kernel; not worth a bootloop.
-# - -O3 for the kernel proper. Full LTO (instead of thin) is chosen at build time (LTO=full).
+# - (-O3 was used up to v1.4; the kernel default -O2 since.) Full LTO (instead of thin) is chosen at build time (LTO=full).
 # None of this changes genksyms input, so symbol CRCs are unaffected (checked by the gate).
 stage_opt(){
-  say "opt: -mtune=cortex-a710 -O3"
+  say "opt: -mtune=cortex-a710 (kernel default -O2; -O3 dropped after v1.4)"
   local M=$C/arch/arm64/Makefile
   python3 - "$M" <<'PY'
 import sys
@@ -238,12 +239,11 @@ old = "# TechAmethyst: tune instruction scheduling for SM7635 (Cortex-A720 + A52
 if old not in s: sys.exit("TechAmethyst tune block not found")
 new = ("# BluedMC: SM7635 (Cortex-A720 + A520). clang 17 has no cortex-a720 model -> tune for cortex-a710.\n"
        "# Scheduling only; ISA unchanged.\n"
-       "KBUILD_CFLAGS += -mtune=cortex-a710\n"
-       "KBUILD_CFLAGS += -O3\n")
+       "KBUILD_CFLAGS += -mtune=cortex-a710\n")
 open(p, "w").write(s.replace(old, new))
 PY
   add_feature opt
-  commit "$BRAND: opt -mtune=cortex-a710 -O3 for SM7635
+  commit "$BRAND: opt -mtune=cortex-a710 for SM7635
 
 clang r487747c has no cortex-a720 model, so the inherited cc-option
 -mtune=cortex-a720 was a no-op."
@@ -306,6 +306,16 @@ stage_clang18(){
   grep -q 'mtune=cortex-a720,-mtune=cortex-a710' "$C/arch/arm64/Makefile" || die "tune line not updated"
   add_feature clang18
   commit "$BRAND: clang18 build with AOSP clang r522817, -mtune=cortex-a720"
+}
+
+# ------------------------------------------------------------------------------------------------ o2
+# v1.0-v1.4 were built with -O3 on top of the kernel's -O2 (CC_OPTIMIZE_FOR_PERFORMANCE). This removes
+# it from such a tree; new trees from stage_opt no longer get it.
+stage_o2(){
+  say "o2: drop -O3 (back to the kernel default -O2)"
+  grep -q '^KBUILD_CFLAGS += -O3$' "$C/arch/arm64/Makefile" || die "no -O3 line in arch/arm64/Makefile"
+  sed -i '/^KBUILD_CFLAGS += -O3$/d' "$C/arch/arm64/Makefile"
+  commit "$BRAND: o2 drop -O3, build with the kernel default -O2"
 }
 
 # ------------------------------------------------------------------------------------------------ fqcodel

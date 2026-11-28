@@ -30,7 +30,7 @@ Added by BluedMC (one commit each on the `kernel` branch):
 | `bbg` | [Baseband Guard](https://github.com/vc-teahouse/Baseband-guard) LSM: blocks writes to critical partitions (modem, bootloaders, …) |
 | `bbrv3` | TCP BBRv3, now the default congestion control (BBR v1 is still available as `bbr`) |
 | `perf` | WildKernels performance patches (memcpy/memcmp/clear_page, f2fs/ext4/dcache tuning, log-spam cuts). The wakelock-timeout and freeze-timeout patches are left out. |
-| `opt` | `-O3`, full LTO (CPU tuning: see `clang18`) |
+| `opt` | full LTO (CPU tuning: see `clang18`). `-O3` up to v1.4; the kernel default `-O2` since. |
 | `lz4` | LZ4 v1.10.0 + arm64 NEON decompressor (zram uses lz4 on HyperOS; port by yuhangle) |
 | `clang18` | built with AOSP clang 18 (r522817) and `-mtune=cortex-a720`. KCFI type hashes are identical to the clang 17 build, so vendor modules are unaffected. |
 | `ksun` | **KernelSU-Next v3.4.2** (pershoot `dev-susfs` 4776e7c, version 33554) + **SUSFS v2.4.0** (susfs4ksu f76b81f): the same pair as WildKernels r23. Adds SUSFS priority-UID filter. Use KernelSU-Next manager v3.4.2 or newer. |
