@@ -1,0 +1,1471 @@
+From 51373997b36afc1ca4884432e87168a1f3928c81 Mon Sep 17 00:00:00 2001
+From: Vincent Guittot <vincent.guittot@linaro.org>
+Date: Wed, 22 Nov 2023 15:01:19 +0100
+Subject: [PATCH 01/26] sched/pelt: Avoid underestimation of task utilization
+
+Lukasz Luba reported that a thread's util_est can significantly decrease as
+a result of sharing the CPU with other threads.
+
+The use case can be easily reproduced with a periodic task TA that runs 1ms
+and sleeps 100us. When the task is alone on the CPU, its max utilization and
+its util_est is around 888. If another similar task starts to run on the
+same CPU, TA will have to share the CPU runtime and its maximum utilization
+will decrease around half the CPU capacity (512) then TA's util_est will
+follow this new maximum trend which is only the result of sharing the CPU
+with others tasks.
+
+Such situation can be detected with runnable_avg wich is close or
+equal to util_avg when TA is alone, but increases above util_avg when TA
+shares the CPU with other threads and wait on the runqueue.
+
+[ We prefer an util_est that overestimate rather than under estimate
+  because in 1st case we will not provide enough performance to the
+  task which will remain under-provisioned, whereas in the other case we
+  will create some idle time which will enable to reduce contention and
+  as a result reduces the util_est so the overestimate will be transient
+  whereas the underestimate will remain. ]
+
+[ mingo: Refined the changelog, added comments from the LKML discussion. ]
+
+Reported-by: Lukasz Luba <lukasz.luba@arm.com>
+Signed-off-by: Vincent Guittot <vincent.guittot@linaro.org>
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+Link: https://lore.kernel.org/lkml/CAKfTPtDd-HhF-YiNTtL9i5k0PfJbF819Yxu4YquzfXgwi7voyw@mail.gmail.com/#t
+Link: https://lore.kernel.org/r/20231122140119.472110-1-vincent.guittot@linaro.org
+Cc: Hongyan Xia <hongyan.xia2@arm.com>
+(cherry picked from commit 444e38ec2ce279cc2362f1cb731d1990784d9d7d)
+---
+ kernel/sched/fair.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index cb997313a6..6ce2087fac 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -4293,6 +4293,11 @@ static inline unsigned long task_util(struct task_struct *p)
+ 	return READ_ONCE(p->se.avg.util_avg);
+ }
+ 
++static inline unsigned long task_runnable(struct task_struct *p)
++{
++	return READ_ONCE(p->se.avg.runnable_avg);
++}
++
+ static inline unsigned long _task_util_est(struct task_struct *p)
+ {
+ 	struct util_est ue = READ_ONCE(p->se.avg.util_est);
+@@ -4416,6 +4421,14 @@ static inline void util_est_update(struct cfs_rq *cfs_rq,
+ 	if (task_util(p) > capacity_orig_of(cpu_of(rq_of(cfs_rq))))
+ 		return;
+ 
++	/*
++	 * To avoid underestimate of task utilization, skip updates of EWMA if
++	 * we cannot grant that thread got all CPU time it wanted.
++	 */
++	if ((ue.enqueued + UTIL_EST_MARGIN) < task_runnable(p))
++		goto done;
++
++
+ 	/*
+ 	 * Update Task's estimated utilization
+ 	 *
+-- 
+2.53.0
+
+
+From 78fa36d4b1475f1f79b1930a1f3c22b18d7c3842 Mon Sep 17 00:00:00 2001
+From: Dawei Li <daweilics@gmail.com>
+Date: Thu, 14 Mar 2024 18:59:16 -0700
+Subject: [PATCH 02/26] sched/fair: Fix initial util_avg calculation
+
+Change se->load.weight to se_weight(se) in the calculation for the
+initial util_avg to avoid unnecessarily inflating the util_avg by 1024
+times.
+
+The reason is that se->load.weight has the unit/scale as the scaled-up
+load, while cfs_rg->avg.load_avg has the unit/scale as the true task
+weight (as mapped directly from the task's nice/priority value). With
+CONFIG_32BIT, the scaled-up load is equal to the true task weight. With
+CONFIG_64BIT, the scaled-up load is 1024 times the true task weight.
+Thus, the current code may inflate the util_avg by 1024 times. The
+follow-up capping will not allow the util_avg value to go wild. But the
+calculation should have the correct logic.
+
+Signed-off-by: Dawei Li <daweilics@gmail.com>
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+Reviewed-by: Vincent Guittot <vincent.guittot@linaro.org>
+Reviewed-by: Vishal Chourasia <vishalc@linux.ibm.com>
+Link: https://lore.kernel.org/r/20240315015916.21545-1-daweilics@gmail.com
+(cherry picked from commit 4416b4adee7c8b5b1e0dc73148ba9d99e36e0dc3)
+---
+ kernel/sched/fair.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 6ce2087fac..a0726f412e 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -815,7 +815,8 @@ void init_entity_runnable_average(struct sched_entity *se)
+  * With new tasks being created, their initial util_avgs are extrapolated
+  * based on the cfs_rq's current util_avg:
+  *
+- *   util_avg = cfs_rq->util_avg / (cfs_rq->load_avg + 1) * se.load.weight
++ *   util_avg = cfs_rq->avg.util_avg / (cfs_rq->avg.load_avg + 1)
++ *		* se_weight(se)
+  *
+  * However, in many cases, the above util_avg does not give a desired
+  * value. Moreover, the sum of the util_avgs may be divergent, such
+@@ -862,7 +863,7 @@ void post_init_entity_util_avg(struct task_struct *p)
+ 
+ 	if (cap > 0) {
+ 		if (cfs_rq->avg.util_avg != 0) {
+-			sa->util_avg  = cfs_rq->avg.util_avg * se->load.weight;
++			sa->util_avg  = cfs_rq->avg.util_avg * se_weight(se);
+ 			sa->util_avg /= (cfs_rq->avg.load_avg + 1);
+ 
+ 			if (sa->util_avg > cap)
+-- 
+2.53.0
+
+
+From 2016610e3a0ada36bada6c55c73745397998f430 Mon Sep 17 00:00:00 2001
+From: Zhongqiu Han <quic_zhonhan@quicinc.com>
+Date: Wed, 9 Oct 2024 17:37:45 +0800
+Subject: [PATCH 03/26] sched: idle: Optimize the generic idle loop by removing
+ needless memory barrier
+
+The memory barrier rmb() in generic idle loop do_idle() function is not
+needed, it doesn't order any load instruction, just remove it as needless
+rmb() can cause performance impact.
+
+The rmb() was introduced by the tglx/history.git commit f2f1b44c75c4
+("[PATCH] Remove RCU abuse in cpu_idle()") to order the loads between
+cpu_idle_map and pm_idle. It pairs with wmb() in function cpu_idle_wait().
+
+And then with the removal of cpu_idle_state in function cpu_idle() and
+wmb() in function cpu_idle_wait() in commit 783e391b7b5b ("x86: Simplify
+cpu_idle_wait"), rmb() no longer has a reason to exist.
+
+After that, commit d16699123434 ("idle: Implement generic idle function")
+implemented a generic idle function cpu_idle_loop() which resembles the
+functionality found in arch/. And it retained the rmb() in generic idle
+loop in file kernel/cpu/idle.c.
+
+And at last, commit cf37b6b48428 ("sched/idle: Move cpu/idle.c to
+sched/idle.c") moved cpu/idle.c to sched/idle.c. And commit c1de45ca831a
+("sched/idle: Add support for tasks that inject idle") renamed function
+cpu_idle_loop() to do_idle().
+
+History Tree: https://git.kernel.org/pub/scm/linux/kernel/git/tglx/history.git
+Signed-off-by: Zhongqiu Han <quic_zhonhan@quicinc.com>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Link: https://lkml.kernel.org/r/20241009093745.9504-1-quic_zhonhan@quicinc.com
+(cherry picked from commit 632f846e3ba941f3f84b4b35951c4cfce0c5f44c)
+---
+ kernel/sched/idle.c | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index f8d32e166b..bd8419c26b 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -297,8 +297,6 @@ static void do_idle(void)
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+-		rmb();
+-
+ 		local_irq_disable();
+ 
+ 		if (cpu_is_offline(cpu)) {
+-- 
+2.53.0
+
+
+From d54a4ca9d0f48314b5807b1b1be782525cad1c36 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Wed, 20 Apr 2022 01:15:01 -0700
+Subject: [PATCH 04/26] sched/core: Skip superfluous acquire barrier in ttwu
+
+ttwu_runnable() unconditionally locks the task's runqueue lock, which
+implies a full barrier across the lock and unlock, so the acquire barrier
+after the control dependency is only needed when the task isn't on the
+runqueue.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit c060c307c203448d3aa90ea7fa109a4c47940934)
+---
+ kernel/sched/core.c | 59 ++++++++++++++++++++++++---------------------
+ 1 file changed, 32 insertions(+), 27 deletions(-)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index ac97be9fc7..4cf55004ea 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4298,38 +4298,43 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
+ 	 * A similar smb_rmb() lives in try_invoke_on_locked_down_task().
+ 	 */
+ 	smp_rmb();
+-	if (READ_ONCE(p->on_rq) && ttwu_runnable(p, wake_flags))
+-		goto unlock;
++	if (READ_ONCE(p->on_rq)) {
++		if (ttwu_runnable(p, wake_flags))
++			goto unlock;
++	} else {
++#ifdef CONFIG_SMP
++		/*
++		 * Ensure we load p->on_cpu _after_ p->on_rq, otherwise it would
++		 * be possible to, falsely, observe p->on_cpu == 0.
++		 *
++		 * One must be running (->on_cpu == 1) in order to remove
++		 * oneself from the runqueue.
++		 *
++		 * __schedule() (switch to task 'p')	try_to_wake_up()
++		 *   STORE p->on_cpu = 1		  LOAD p->on_rq
++		 *   UNLOCK rq->lock
++		 *
++		 * __schedule() (put 'p' to sleep)
++		 *   LOCK rq->lock			  smp_rmb();
++		 *   smp_mb__after_spinlock();
++		 *   STORE p->on_rq = 0			  LOAD p->on_cpu
++		 *
++		 * Pairs with the LOCK+smp_mb__after_spinlock() on rq->lock in
++		 * __schedule().  See the comment for smp_mb__after_spinlock().
++		 *
++		 * Form a control-dep-acquire with p->on_rq == 0 above, to
++		 * ensure schedule()'s deactivate_task() has 'happened' and p
++		 * will no longer care about it's own p->state. See the comment
++		 * in __schedule().
++		 */
++		smp_acquire__after_ctrl_dep();
++#endif
++	}
+ 
+ 	if (READ_ONCE(p->__state) & TASK_UNINTERRUPTIBLE)
+ 		trace_sched_blocked_reason(p);
+ 
+ #ifdef CONFIG_SMP
+-	/*
+-	 * Ensure we load p->on_cpu _after_ p->on_rq, otherwise it would be
+-	 * possible to, falsely, observe p->on_cpu == 0.
+-	 *
+-	 * One must be running (->on_cpu == 1) in order to remove oneself
+-	 * from the runqueue.
+-	 *
+-	 * __schedule() (switch to task 'p')	try_to_wake_up()
+-	 *   STORE p->on_cpu = 1		  LOAD p->on_rq
+-	 *   UNLOCK rq->lock
+-	 *
+-	 * __schedule() (put 'p' to sleep)
+-	 *   LOCK rq->lock			  smp_rmb();
+-	 *   smp_mb__after_spinlock();
+-	 *   STORE p->on_rq = 0			  LOAD p->on_cpu
+-	 *
+-	 * Pairs with the LOCK+smp_mb__after_spinlock() on rq->lock in
+-	 * __schedule().  See the comment for smp_mb__after_spinlock().
+-	 *
+-	 * Form a control-dep-acquire with p->on_rq == 0 above, to ensure
+-	 * schedule()'s deactivate_task() has 'happened' and p will no longer
+-	 * care about it's own p->state. See the comment in __schedule().
+-	 */
+-	smp_acquire__after_ctrl_dep();
+-
+ 	/*
+ 	 * We're doing the wakeup (@success == 1), they did a dequeue (p->on_rq
+ 	 * == 0), which means we need to do an enqueue, change p->state to
+-- 
+2.53.0
+
+
+From de905059d35a117c5e4c8cbd25ac4e7b8802d767 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 2 Dec 2023 20:58:01 -0800
+Subject: [PATCH 05/26] cpuidle: Reject idle entry if need_resched() is true
+
+There's no reason to enter idle at this point in __CPU_PM_CPU_IDLE_ENTER()
+if the CPU needs to reschedule. Instead of fruitlessly entering the
+architecture's idle routine, reject the idle entry attempt with an error as
+an optimization.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit f6a0b43b3c5360db17b91e9c82977ee7441b13e9)
+---
+ include/linux/cpuidle.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/cpuidle.h b/include/linux/cpuidle.h
+index c223ca3eeb..5119a6031d 100644
+--- a/include/linux/cpuidle.h
++++ b/include/linux/cpuidle.h
+@@ -286,7 +286,9 @@ extern s64 cpuidle_governor_latency_req(unsigned int cpu);
+ ({									\
+ 	int __ret = 0;							\
+ 									\
+-	if (!idx) {							\
++	if (need_resched()) {						\
++		__ret = -1;						\
++	} else if (!idx) {						\
+ 		cpu_do_idle();						\
+ 		return idx;						\
+ 	}								\
+-- 
+2.53.0
+
+
+From bf371544319680dc80cbb99c505e5b7fe65a5e89 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Tue, 19 Apr 2022 23:32:22 -0700
+Subject: [PATCH 06/26] rcu: Make the grace period workers unbound again
+
+After a dedicated grace-period workqueue was added to RCU in order to
+benefit from rescuer threads, the relevant workers were moved to the new
+workqueue away from system_power_efficient_wq. The old workqueue was
+unbound, which is desirable for performance reasons. Making the workers
+bound measurably regressed performance, so make them unbound again.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit e3337b66179c7f70cabedb26588543c337b6156d)
+---
+ kernel/rcu/tree.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/rcu/tree.c b/kernel/rcu/tree.c
+index 3ec1d3a874..1a3381995b 100644
+--- a/kernel/rcu/tree.c
++++ b/kernel/rcu/tree.c
+@@ -4557,7 +4557,8 @@ static void __init rcu_start_exp_gp_kworkers(void)
+ 
+ static inline void rcu_alloc_par_gp_wq(void)
+ {
+-	rcu_par_gp_wq = alloc_workqueue("rcu_par_gp", WQ_MEM_RECLAIM, 0);
++	rcu_par_gp_wq = alloc_workqueue("rcu_par_gp",
++					WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+ 	WARN_ON(!rcu_par_gp_wq);
+ }
+ #endif /* CONFIG_RCU_EXP_KTHREAD */
+@@ -4921,7 +4922,7 @@ void __init rcu_init(void)
+ 	rcutree_online_cpu(cpu);
+ 
+ 	/* Create workqueue for Tree SRCU and for expedited GPs. */
+-	rcu_gp_wq = alloc_workqueue("rcu_gp", WQ_MEM_RECLAIM, 0);
++	rcu_gp_wq = alloc_workqueue("rcu_gp", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+ 	WARN_ON(!rcu_gp_wq);
+ 	rcu_alloc_par_gp_wq();
+ 
+-- 
+2.53.0
+
+
+From f11a42cde56c64b6c8b384d0dc62b7111f165279 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 6 Feb 2021 19:51:14 -0800
+Subject: [PATCH 07/26] selinux: Avoid dynamic memory allocation for
+ INITCONTEXTLEN buffers
+
+The default INITCONTEXTLEN-sized buffers can fit on the stack. Do so to
+save a call to kmalloc() in a hot path.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 4201cae185ac2928a5d883f97ac1e1ee12b47148)
+---
+ security/selinux/hooks.c | 15 ++++++---------
+ 1 file changed, 6 insertions(+), 9 deletions(-)
+
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index e1aab3eeb3..02b855789d 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -1323,20 +1323,15 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				  u32 def_sid, u32 *sid)
+ {
+ #define INITCONTEXTLEN 255
+-	char *context;
++	char context_onstack[INITCONTEXTLEN + 1] __aligned(sizeof(long));
++	char *context = context_onstack;
+ 	unsigned int len;
+ 	int rc;
+ 
+ 	len = INITCONTEXTLEN;
+-	context = kmalloc(len + 1, GFP_NOFS);
+-	if (!context)
+-		return -ENOMEM;
+-
+ 	context[len] = '\0';
+ 	rc = __vfs_getxattr(dentry, inode, XATTR_NAME_SELINUX, context, len);
+ 	if (rc == -ERANGE) {
+-		kfree(context);
+-
+ 		/* Need a larger buffer.  Query for the right size. */
+ 		rc = __vfs_getxattr(dentry, inode, XATTR_NAME_SELINUX, NULL, 0);
+ 		if (rc < 0)
+@@ -1352,7 +1347,8 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				    context, len);
+ 	}
+ 	if (rc < 0) {
+-		kfree(context);
++		if (context != context_onstack)
++			kfree(context);
+ 		if (rc != -ENODATA) {
+ 			pr_warn("SELinux: %s:  getxattr returned %d for dev=%s ino=%ld\n",
+ 				__func__, -rc, inode->i_sb->s_id, inode->i_ino);
+@@ -1376,7 +1372,8 @@ static int inode_doinit_use_xattr(struct inode *inode, struct dentry *dentry,
+ 				__func__, context, -rc, dev, ino);
+ 		}
+ 	}
+-	kfree(context);
++	if (context != context_onstack)
++		kfree(context);
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+
+
+From 6e54cf6ad93198061e527137d9bfd0fcf45bb088 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 27 May 2023 14:57:21 -0700
+Subject: [PATCH 08/26] selinux: Avoid dynamic memory allocation for temporary
+ scontext buffers
+
+Common sizes for the scontext buffers are small enough to fit on the stack,
+saving two dynamic memory allocations from this hot path.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit c2187dee5bb3b0e9b87b5e7474fb65977f0c360c)
+---
+ security/selinux/ss/services.c | 38 +++++++++++++++++++++++++---------
+ 1 file changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index ff819ab7ac..a4c074afd2 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -1532,6 +1532,8 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 	struct selinux_policy *policy;
+ 	struct policydb *policydb;
+ 	struct sidtab *sidtab;
++	char scontext2_onstack[SZ_128] __aligned(sizeof(long));
++	char str_onstack[SZ_128] __aligned(sizeof(long));
+ 	char *scontext2, *str = NULL;
+ 	struct context context;
+ 	int rc = 0;
+@@ -1541,9 +1543,15 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 		return -EINVAL;
+ 
+ 	/* Copy the string to allow changes and ensure a NUL terminator */
+-	scontext2 = kmemdup_nul(scontext, scontext_len, gfp_flags);
+-	if (!scontext2)
+-		return -ENOMEM;
++	if (scontext_len < sizeof(scontext2_onstack)) {
++		scontext2 = scontext2_onstack;
++		memcpy(scontext2, scontext, scontext_len);
++		scontext2[scontext_len] = '\0';
++	} else {
++		scontext2 = kmemdup_nul(scontext, scontext_len, gfp_flags);
++		if (!scontext2)
++			return -ENOMEM;
++	}
+ 
+ 	if (!selinux_initialized(state)) {
+ 		int i;
+@@ -1563,10 +1571,16 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 
+ 	if (force) {
+ 		/* Save another copy for storing in uninterpreted form */
+-		rc = -ENOMEM;
+-		str = kstrdup(scontext2, gfp_flags);
+-		if (!str)
+-			goto out;
++		if (scontext2 == scontext2_onstack) {
++			str = str_onstack;
++			memcpy(str, scontext2, scontext_len + 1);
++		} else {
++			str = kstrdup(scontext2, gfp_flags);
++			if (!str) {
++				rc = -ENOMEM;
++				goto out;
++			}
++		}
+ 	}
+ retry:
+ 	rcu_read_lock();
+@@ -1577,7 +1591,7 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 				      &context, def_sid);
+ 	if (rc == -EINVAL && force) {
+ 		context.str = str;
+-		context.len = strlen(str) + 1;
++		context.len = scontext_len + 1;
+ 		str = NULL;
+ 	} else if (rc)
+ 		goto out_unlock;
+@@ -1591,12 +1605,16 @@ static int security_context_to_sid_core(struct selinux_state *state,
+ 		context_destroy(&context);
+ 		goto retry;
+ 	}
++	if (context.str == str_onstack)
++		context.str = NULL;
+ 	context_destroy(&context);
+ out_unlock:
+ 	rcu_read_unlock();
+ out:
+-	kfree(scontext2);
+-	kfree(str);
++	if (scontext2 != scontext2_onstack) {
++		kfree(scontext2);
++		kfree(str);
++	}
+ 	return rc;
+ }
+ 
+-- 
+2.53.0
+
+
+From f70a908fd7a2065e7939fa9e2586c303d9c616bb Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 27 May 2023 15:09:21 -0700
+Subject: [PATCH 09/26] kernel: Eliminate dynamic memory allocation in
+ prctl_set_vma()
+
+ANON_VMA_NAME_MAX_LEN is 256 bytes, which fits on the stack just fine.
+
+Open code strndup_user() without the kmalloc() so we can use an on-stack
+buffer, eliminating the dynamic memory allocation entirely.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 8ecf9c4bc858e15750e1ce13df4f0c0551c54d0d)
+---
+ kernel/sys.c | 23 +++++++++++++++--------
+ 1 file changed, 15 insertions(+), 8 deletions(-)
+
+diff --git a/kernel/sys.c b/kernel/sys.c
+index e75d41223b..6addd98b91 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2373,6 +2373,7 @@ static inline bool is_valid_name_char(char ch)
+ static int prctl_set_vma(unsigned long opt, unsigned long addr,
+ 			 unsigned long size, unsigned long arg)
+ {
++	char name[ANON_VMA_NAME_MAX_LEN] __aligned(sizeof(long));
+ 	struct mm_struct *mm = current->mm;
+ 	const char __user *uname;
+ 	struct anon_vma_name *anon_name = NULL;
+@@ -2383,21 +2384,27 @@ static int prctl_set_vma(unsigned long opt, unsigned long addr,
+ 	case PR_SET_VMA_ANON_NAME:
+ 		uname = (const char __user *)arg;
+ 		if (uname) {
+-			char *name, *pch;
++			char *pch;
++			long len;
+ 
+-			name = strndup_user(uname, ANON_VMA_NAME_MAX_LEN);
+-			if (IS_ERR(name))
+-				return PTR_ERR(name);
++			len = strnlen_user(uname, sizeof(name));
++			if (!len)
++				return -EFAULT;
++
++			if (len > sizeof(name))
++				return -EINVAL;
++
++			if (copy_from_user(name, uname, len))
++				return -EFAULT;
++
++			name[len - 1] = '\0';
+ 
+ 			for (pch = name; *pch != '\0'; pch++) {
+-				if (!is_valid_name_char(*pch)) {
+-					kfree(name);
++				if (!is_valid_name_char(*pch))
+ 					return -EINVAL;
+-				}
+ 			}
+ 			/* anon_vma has its own copy */
+ 			anon_name = anon_vma_name_alloc(name);
+-			kfree(name);
+ 			if (!anon_name)
+ 				return -ENOMEM;
+ 
+-- 
+2.53.0
+
+
+From 4ae5ed1f2c10923e7ba72ccc72f975b8fd90c83c Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 27 May 2023 15:42:16 -0700
+Subject: [PATCH 10/26] kernfs: Avoid dynamic memory allocation for small
+ write_iter() buffers
+
+Most write_iter() buffers are rather small and can fit on the stack,
+eliminating the need to allocate them dynamically. Reserve a 64 B stack
+buffer for this purpose to avoid the overhead of dynamic memory allocation.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 0b3ee6dc0e9460d6376e5df64ab843866cadd6cd)
+---
+ fs/kernfs/file.c | 21 +++++++++++++--------
+ 1 file changed, 13 insertions(+), 8 deletions(-)
+
+diff --git a/fs/kernfs/file.c b/fs/kernfs/file.c
+index 5087d18cd1..e2ed6e9685 100644
+--- a/fs/kernfs/file.c
++++ b/fs/kernfs/file.c
+@@ -313,6 +313,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 	struct kernfs_open_file *of = kernfs_of(iocb->ki_filp);
+ 	ssize_t len = iov_iter_count(iter);
+ 	const struct kernfs_ops *ops;
++	char buf_onstack[SZ_64] __aligned(sizeof(long));
+ 	char *buf;
+ 
+ 	if (of->atomic_write_len) {
+@@ -322,13 +323,17 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 		len = min_t(size_t, len, PAGE_SIZE);
+ 	}
+ 
+-	buf = of->prealloc_buf;
+-	if (buf)
+-		mutex_lock(&of->prealloc_mutex);
+-	else
+-		buf = kmalloc(len + 1, GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
++	if (len < sizeof(buf_onstack)) {
++		buf = buf_onstack;
++	} else {
++		buf = of->prealloc_buf;
++		if (buf)
++			mutex_lock(&of->prealloc_mutex);
++		else
++			buf = kmalloc(len + 1, GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++	}
+ 
+ 	if (copy_from_iter(buf, len, iter) != len) {
+ 		len = -EFAULT;
+@@ -362,7 +367,7 @@ static ssize_t kernfs_fop_write_iter(struct kiocb *iocb, struct iov_iter *iter)
+ out_free:
+ 	if (buf == of->prealloc_buf)
+ 		mutex_unlock(&of->prealloc_mutex);
+-	else
++	else if (buf != buf_onstack)
+ 		kfree(buf);
+ 	return len;
+ }
+-- 
+2.53.0
+
+
+From 735b4b92130c08b2f17a8e455bf5b14eaed3daa1 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 27 May 2023 15:15:54 -0700
+Subject: [PATCH 11/26] drm/bridge: Eliminate dynamic memory allocation for one
+ out bus format
+
+When there's only one out bus format, there's no need to allocate memory
+dynamically from drm_atomic_bridge_chain_select_bus_fmts(). Use an on-stack
+buffer in this case to eliminate the dynamic memory allocation, as this is
+a hot path.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 28d69c2bfec726def44269e836b4aab66ad31d0f)
+---
+ drivers/gpu/drm/drm_bridge.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_bridge.c b/drivers/gpu/drm/drm_bridge.c
+index 1545c50fd1..0eeb90dfb1 100644
+--- a/drivers/gpu/drm/drm_bridge.c
++++ b/drivers/gpu/drm/drm_bridge.c
+@@ -971,6 +971,7 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 	struct drm_bridge_state *last_bridge_state;
+ 	unsigned int i, num_out_bus_fmts = 0;
+ 	struct drm_bridge *last_bridge;
++	u32 out_bus_fmts_onstack;
+ 	u32 *out_bus_fmts;
+ 	int ret = 0;
+ 
+@@ -1000,9 +1001,7 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 			return -ENOMEM;
+ 	} else {
+ 		num_out_bus_fmts = 1;
+-		out_bus_fmts = kmalloc(sizeof(*out_bus_fmts), GFP_KERNEL);
+-		if (!out_bus_fmts)
+-			return -ENOMEM;
++		out_bus_fmts = &out_bus_fmts_onstack;
+ 
+ 		if (conn->display_info.num_bus_formats &&
+ 		    conn->display_info.bus_formats)
+@@ -1018,7 +1017,8 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
+ 			break;
+ 	}
+ 
+-	kfree(out_bus_fmts);
++	if (out_bus_fmts != &out_bus_fmts_onstack)
++		kfree(out_bus_fmts);
+ 
+ 	return ret;
+ }
+-- 
+2.53.0
+
+
+From a4a12b3a27e455ef7854a96e7ca7a485c0bcf3d8 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sun, 26 Sep 2021 00:29:38 -0700
+Subject: [PATCH 12/26] mm: Omit RCU read lock in list_lru_count_one() when RCU
+ isn't needed
+
+The RCU read lock isn't necessary in list_lru_count_one() when the
+condition that requires RCU (CONFIG_MEMCG && !CONFIG_SLOB) isn't met.
+The highly-frequent RCU lock and unlock adds measurable overhead to the
+shrink_slab() path when it isn't needed. As such, we can simply omit the
+RCU read lock in this case to improve performance.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 60c0b8a9113a244a1a44c0ac2fff4ee8ef91aed0)
+---
+ mm/list_lru.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+index a05e5bef3b..0ead8e6651 100644
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -178,6 +178,7 @@ EXPORT_SYMBOL_GPL(list_lru_isolate_move);
+ unsigned long list_lru_count_one(struct list_lru *lru,
+ 				 int nid, struct mem_cgroup *memcg)
+ {
++#if defined(CONFIG_MEMCG) && !defined(CONFIG_SLOB)
+ 	struct list_lru_one *l;
+ 	long count;
+ 
+@@ -190,6 +191,9 @@ unsigned long list_lru_count_one(struct list_lru *lru,
+ 		count = 0;
+ 
+ 	return count;
++#else
++	return READ_ONCE(lru->node[nid].lru.nr_items);
++#endif
+ }
+ EXPORT_SYMBOL_GPL(list_lru_count_one);
+ 
+-- 
+2.53.0
+
+
+From 897fdef6778fb8937057a97b50e3d80c57096ca9 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Tue, 11 Jun 2024 21:58:20 -0700
+Subject: [PATCH 13/26] media: videobuf2: Perform a synchronized wake for
+ waiting processes
+
+Processes waiting to consume buffers are handed off buffers from the kernel
+with the kernel's producer often going to sleep right after. This matches a
+synchronized wake pattern and can benefit from improved scheduling by
+making the scheduler aware of it via a sync wake.
+
+Perform a synchronized wake in vb2_buffer_done() so waiting processes can
+be scheduled in sync with kernel-side buffer producers.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit dbd87de0e4efb4fc81e1c65deea3ca818c8ab41b)
+---
+ drivers/media/common/videobuf2/videobuf2-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/common/videobuf2/videobuf2-core.c b/drivers/media/common/videobuf2/videobuf2-core.c
+index a50a1f0a73..5064235e04 100644
+--- a/drivers/media/common/videobuf2/videobuf2-core.c
++++ b/drivers/media/common/videobuf2/videobuf2-core.c
+@@ -1109,7 +1109,7 @@ void vb2_buffer_done(struct vb2_buffer *vb, enum vb2_buffer_state state)
+ 		return;
+ 	default:
+ 		/* Inform any processes that may be waiting for buffers */
+-		wake_up(&q->done_wq);
++		wake_up_sync(&q->done_wq);
+ 		break;
+ 	}
+ }
+-- 
+2.53.0
+
+
+From cbf61b1b932dd353fc38cc4967cbbbf40b4ddb78 Mon Sep 17 00:00:00 2001
+From: John Dias <joaodias@google.com>
+Date: Fri, 12 Aug 2016 08:36:08 -0700
+Subject: [PATCH 14/26] staging: binder: Set binder_debug_mask=0 to suppress
+ logging
+
+Excessive logging -- not present on angler -- is affecting
+performance, contributing to missed audio deadlines and likely other
+latency-dependent tasks.
+Bug: 30375418
+
+Change-Id: I88b9c7fa4540ad46e564f44a0e589b5215e8487d
+Signed-off-by: Alex Naidis <alex.naidis@linux.com>
+Signed-off-by: engstk <eng.stk@sapo.pt>
+Signed-off-by: Panchajanya1999 <panchajanya@azure-dev.live>
+(cherry picked from commit 704bf92fcae9db95e5099f09b50a01562efc60e8)
+Signed-off-by: Panchajanya1999 <kernel@panchajanya.dev>
+(cherry picked from commit fb7b02f89b83ccea82528646a966d226e758027e)
+(cherry picked from commit bd1bf660ddcc893576186ba765eb8537f9153d5d)
+(cherry picked from commit 9a93663fe5ba93a0b5f31b666fde575db9051acb)
+---
+ drivers/android/binder.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 7b56e591d2..50909352bb 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -114,8 +114,7 @@ enum {
+ 	BINDER_DEBUG_PRIORITY_CAP           = 1U << 13,
+ 	BINDER_DEBUG_SPINLOCKS              = 1U << 14,
+ };
+-static uint32_t binder_debug_mask = BINDER_DEBUG_USER_ERROR |
+-	BINDER_DEBUG_FAILED_TRANSACTION | BINDER_DEBUG_DEAD_TRANSACTION;
++static uint32_t binder_debug_mask = 0;
+ module_param_named(debug_mask, binder_debug_mask, uint, 0644);
+ 
+ char *binder_devices_param = CONFIG_ANDROID_BINDER_DEVICES;
+-- 
+2.53.0
+
+
+From 24d22199db36e550f173f4e12327876e94f358c3 Mon Sep 17 00:00:00 2001
+From: chkndrp <chkndrp@gmail.com>
+Date: Sun, 2 Aug 2026 02:10:53 +0200
+Subject: [PATCH 15/26] mm: swap: force null page-cluster value
+
+* Non-zero page-cluster values help rotational drives, but they increase latency on zRAM.
+
+* This change sets the default value to 0 on systems where init scripts do not set it at boot properly, like in my case.
+
+Signed-off-by: chkndrp <chkndrp@gmail.com>
+(cherry picked from commit 26b2e799dd20c153a944825ede0b9e1c23ef1e7e)
+---
+ mm/swap.c | 13 ++-----------
+ 1 file changed, 2 insertions(+), 11 deletions(-)
+
+diff --git a/mm/swap.c b/mm/swap.c
+index 36b13afaed..e26127d107 100644
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -1111,15 +1111,6 @@ EXPORT_SYMBOL(pagevec_lookup_range_tag);
+  */
+ void __init swap_setup(void)
+ {
+-	unsigned long megs = totalram_pages() >> (20 - PAGE_SHIFT);
+-
+-	/* Use a smaller cluster for small-memory machines */
+-	if (megs < 16)
+-		page_cluster = 2;
+-	else
+-		page_cluster = 3;
+-	/*
+-	 * Right now other parts of the system means that we
+-	 * _really_ don't want to cluster much more
+-	 */
++	/* Force page-cluster to be 0 on boot */
++	page_cluster = 0;
+ }
+-- 
+2.53.0
+
+
+From 9dcb43d9da44cef722e1c89491be29de9048976a Mon Sep 17 00:00:00 2001
+From: chkndrp <chkndrp@gmail.com>
+Date: Mon, 14 Sep 2026 21:38:56 +0200
+Subject: [PATCH 16/26] cpufreq: workaround specific issue during boot with 5%
+ and less charge
+
+* When device is booting and it's charged below 5%, the powersave governor will be forced to all clusters forever by some shell process launched by init.
+
+Signed-off-by: chkndrp <chkndrp@gmail.com>
+(cherry picked from commit 283dfc48bc24d2198e8c5b86852e374776110093)
+---
+ drivers/cpufreq/cpufreq.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index bcb81cb564..dedd0dedfa 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -787,6 +787,7 @@ static ssize_t show_scaling_governor(struct cpufreq_policy *policy, char *buf)
+ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
+ 					const char *buf, size_t count)
+ {
++	struct cpufreq_governor *walt_available;
+ 	char str_governor[16];
+ 	int ret;
+ 
+@@ -794,6 +795,19 @@ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
+ 	if (ret != 1)
+ 		return -EINVAL;
+ 
++	/* Workaround: Fuck ROM maintainers for not fixing this. */
++    if (sysfs_streq(str_governor, "powersave") && 
++        ktime_get_boottime_seconds() < 60) {
++
++        walt_available = cpufreq_parse_governor("walt");
++        if (walt_available) {
++            module_put(walt_available->owner);
++            strscpy(str_governor, "walt", sizeof(str_governor));
++        } else {
++            strscpy(str_governor, "schedutil", sizeof(str_governor));
++        }
++    }
++
+ 	if (cpufreq_driver->setpolicy) {
+ 		unsigned int new_pol;
+ 
+-- 
+2.53.0
+
+
+From 80add343b9d78db07756204a2a886fe8aad025f7 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 12 Oct 2024 21:21:29 -0700
+Subject: [PATCH 17/26] uid_sys_stats: Convert uid_lock from a spin lock to
+ rt_mutex
+
+In commit 97f2f8a065cb ("ANDROID: uid_sys_stat: split the global lock
+uid_lock to the fine-grained locks for each hlist in hash_table"), the lock
+was converted into a spin lock because it was acquired under an RCU read
+lock. Since that is no longer the case, convert uid_lock back to rt_mutex
+since it is held with preemption disabled for a very long time, creating
+system-wide stutters:
+  # tracer: preemptoff
+  #
+  # preemptoff latency trace v1.1.5 on 6.1.75-Sultan
+  # --------------------------------------------------------------------
+  # latency: 1624 us, #8492/8492, CPU#5 | (M:preempt VP:0, KP:0, SP:0 HP:0 #P:8)
+  #    -----------------
+  #    | task: batterystats-wo-1518 (uid:1000 nice:0 policy:0 rt_prio:0)
+  #    -----------------
+  #  => started at: uid_cputime_show
+  #  => ended at:   uid_cputime_show
+  #
+  #
+  #                    _------=> CPU#
+  #                   / _-----=> irqs-off/BH-disabled
+  #                  | / _----=> need-resched
+  #                  || / _---=> hardirq/softirq
+  #                  ||| / _--=> preempt-depth
+  #                  |||| / _-=> migrate-disable
+  #                  ||||| /     delay
+  #  cmd     pid     |||||| time  |   caller
+  #     \   /        ||||||  \    |    /
+     <...>-1518      5...1.    0us : _raw_spin_lock <-uid_cputime_show
+                                    ...
+     <...>-1518      5...1. 1625us : _raw_spin_unlock <-uid_cputime_show
+     <...>-1518      5...1. 1625us : tracer_preempt_on <-uid_cputime_show
+     <...>-1518      5...1. 1627us : <stack trace>
+   => _raw_spin_unlock
+   => uid_cputime_show
+   => seq_read_iter
+   => seq_read
+   => proc_reg_read
+   => vfs_read
+   => __arm64_sys_read
+   => invoke_syscall.constprop.0
+   => do_el0_svc
+   => el0_svc
+   => el0t_64_sync_handler
+   => el0t_64_sync
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 04dee015f7a8c135398c2e688379101fcf9dd854)
+---
+ drivers/misc/uid_sys_stats.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/misc/uid_sys_stats.c b/drivers/misc/uid_sys_stats.c
+index e2d29ac2e2..8b71d541f6 100644
+--- a/drivers/misc/uid_sys_stats.c
++++ b/drivers/misc/uid_sys_stats.c
+@@ -23,11 +23,11 @@
+ #include <linux/mm.h>
+ #include <linux/proc_fs.h>
+ #include <linux/profile.h>
++#include <linux/rtmutex.h>
+ #include <linux/sched/cputime.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+-#include <linux/spinlock_types.h>
+ 
+ #define UID_HASH_BITS	10
+ #define UID_HASH_NUMS	(1 << UID_HASH_BITS)
+@@ -35,7 +35,7 @@ DECLARE_HASHTABLE(hash_table, UID_HASH_BITS);
+ /*
+  * uid_lock[bkt] ensure consistency of hash_table[bkt]
+  */
+-spinlock_t uid_lock[UID_HASH_NUMS];
++static struct rt_mutex uid_lock[UID_HASH_NUMS];
+ 
+ static struct proc_dir_entry *cpu_parent;
+ static struct proc_dir_entry *io_parent;
+@@ -75,28 +75,28 @@ struct uid_entry {
+ 
+ static inline int trylock_uid(uid_t uid)
+ {
+-	return spin_trylock(
++	return rt_mutex_trylock(
+ 		&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void lock_uid(uid_t uid)
+ {
+-	spin_lock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
++	rt_mutex_lock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void unlock_uid(uid_t uid)
+ {
+-	spin_unlock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
++	rt_mutex_unlock(&uid_lock[hash_min(uid, HASH_BITS(hash_table))]);
+ }
+ 
+ static inline void lock_uid_by_bkt(u32 bkt)
+ {
+-	spin_lock(&uid_lock[bkt]);
++	rt_mutex_lock(&uid_lock[bkt]);
+ }
+ 
+ static inline void unlock_uid_by_bkt(u32 bkt)
+ {
+-	spin_unlock(&uid_lock[bkt]);
++	rt_mutex_unlock(&uid_lock[bkt]);
+ }
+ 
+ static u64 compute_write_bytes(struct task_io_accounting *ioac)
+@@ -530,7 +530,7 @@ static void init_hash_table_and_lock(void)
+ 
+ 	hash_init(hash_table);
+ 	for (i = 0; i < UID_HASH_NUMS; i++)
+-		spin_lock_init(&uid_lock[i]);
++		rt_mutex_init(&uid_lock[i]);
+ }
+ 
+ static int __init proc_uid_sys_stats_init(void)
+-- 
+2.53.0
+
+
+From fd11fc1ffe2846f576c2e4edbf1c07d52e37acd0 Mon Sep 17 00:00:00 2001
+From: BluedMC <bluedmc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:30:57 +1300
+Subject: [PATCH 18/26] cpufreq: low-battery boot workaround: kernel style,
+ neutral comment
+
+---
+ drivers/cpufreq/cpufreq.c | 25 +++++++++++++------------
+ 1 file changed, 13 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index dedd0dedfa..c95db57383 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -795,18 +795,19 @@ static ssize_t store_scaling_governor(struct cpufreq_policy *policy,
+ 	if (ret != 1)
+ 		return -EINVAL;
+ 
+-	/* Workaround: Fuck ROM maintainers for not fixing this. */
+-    if (sysfs_streq(str_governor, "powersave") && 
+-        ktime_get_boottime_seconds() < 60) {
+-
+-        walt_available = cpufreq_parse_governor("walt");
+-        if (walt_available) {
+-            module_put(walt_available->owner);
+-            strscpy(str_governor, "walt", sizeof(str_governor));
+-        } else {
+-            strscpy(str_governor, "schedutil", sizeof(str_governor));
+-        }
+-    }
++	/*
++	 * amethyst/HyperOS: when booting at <=5% charge, an init shell script forces "powersave" on all
++	 * clusters and never restores it. During the first minute of boot, use walt (or schedutil).
++	 */
++	if (sysfs_streq(str_governor, "powersave") && ktime_get_boottime_seconds() < 60) {
++		walt_available = cpufreq_parse_governor("walt");
++		if (walt_available) {
++			module_put(walt_available->owner);
++			strscpy(str_governor, "walt", sizeof(str_governor));
++		} else {
++			strscpy(str_governor, "schedutil", sizeof(str_governor));
++		}
++	}
+ 
+ 	if (cpufreq_driver->setpolicy) {
+ 		unsigned int new_pol;
+-- 
+2.53.0
+
+
+From 9717da972889900e6e2a9fb649294a5aeaafa4ef Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Thu, 6 May 2021 00:12:28 -0700
+Subject: [PATCH 19/26] sched/fair: Compile out NUMA code entirely when NUMA is
+ disabled
+
+Scheduler code is very hot and every little optimization counts. Instead
+of constantly checking sched_numa_balancing from task_tick_fair() when NUMA
+is disabled, compile it out.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit ae92437908a0b3a511f73704fea24d3520f73bdd)
+---
+ kernel/sched/fair.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index a0726f412e..1ff7f04f83 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -12046,7 +12046,8 @@ static void task_tick_fair(struct rq *rq, struct task_struct *curr, int queued)
+ 		entity_tick(cfs_rq, se, queued);
+ 	}
+ 
+-	if (static_branch_unlikely(&sched_numa_balancing))
++	if (IS_ENABLED(CONFIG_NUMA_BALANCING) &&
++	    static_branch_unlikely(&sched_numa_balancing))
+ 		task_tick_numa(rq, curr);
+ 
+ 	update_misfit_status(curr, rq);
+-- 
+2.53.0
+
+
+From 067c3300df8ee0ef31440fb03877660e3336696c Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Fri, 24 Nov 2023 21:10:37 -0800
+Subject: [PATCH 20/26] sched/fair: Set migration cost to zero to leverage
+ DynamIQ Shared Unit
+
+Within a DynamIQ Shared Unit (DSU), task migration cost is optimized
+through L2 and L3 cache sharing. When a task is migrated between CPUs
+within the same DSU cluster, there is no loss of L2$ and L3$ locality.
+
+Since all CPU cores are tightly interconnected within a DSU, set the task
+migration cost to zero knowing that the DSU will facilitate L$ sharing via
+snooping.
+
+This leverages the DSU to improve power consumption and performance on
+systems which contain a single DSU cluster.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit a4fe6abab085aec65322977f565b9bfaf9b3e462)
+---
+ kernel/sched/fair.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 1ff7f04f83..c3a9837dd5 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -133,7 +133,7 @@ unsigned int sysctl_sched_wakeup_granularity			= 1000000UL;
+ EXPORT_SYMBOL_GPL(sysctl_sched_wakeup_granularity);
+ static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000UL;
+ 
+-const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
++const_debug unsigned int sysctl_sched_migration_cost	= 0UL;
+ 
+ int sched_thermal_decay_shift;
+ static int __init setup_sched_thermal_decay_shift(char *str)
+-- 
+2.53.0
+
+
+From f25bd48c3be6cd746d4361b7aacf52ab4c89945e Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Mon, 23 Sep 2024 23:24:34 -0700
+Subject: [PATCH 21/26] sched/fair: Don't needlessly migrate a lone task to a
+ higher capacity CPU
+
+When a CPU has only one running CFS task and there's a higher capacity CPU
+that's idle, that lone task may be migrated to the higher capacity CPU just
+because of RT and IRQ load.
+
+If the CPU running the lone CFS task has sufficient capacity for the task,
+then let it run that task. Migrating the task up to a higher capacity CPU
+causes that CPU to be kicked out of idle and degrades energy efficiency
+without an appreciable performance improvement. The load balancer will take
+care of migrating the task anyway if it becomes a misfit, so this heuristic
+isn't needed.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit 28a9b38f90fdabaa9f755a21a8c98a8cada19a6a)
+---
+ kernel/sched/fair.c | 28 ----------------------------
+ 1 file changed, 28 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index c3a9837dd5..4e352f5bf0 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -10624,27 +10624,12 @@ imbalanced_active_balance(struct lb_env *env)
+ 
+ static int need_active_balance(struct lb_env *env)
+ {
+-	struct sched_domain *sd = env->sd;
+-
+ 	if (asym_active_balance(env))
+ 		return 1;
+ 
+ 	if (imbalanced_active_balance(env))
+ 		return 1;
+ 
+-	/*
+-	 * The dst_cpu is idle and the src_cpu CPU has only 1 CFS task.
+-	 * It's worth migrating the task if the src_cpu's capacity is reduced
+-	 * because of other sched_class or IRQs if more capacity stays
+-	 * available on dst_cpu.
+-	 */
+-	if ((env->idle != CPU_NOT_IDLE) &&
+-	    (env->src_rq->cfs.h_nr_running == 1)) {
+-		if ((check_cpu_capacity(env->src_rq, sd)) &&
+-		    (capacity_of(env->src_cpu)*sd->imbalance_pct < capacity_of(env->dst_cpu)*100))
+-			return 1;
+-	}
+-
+ 	if (env->migration_type == migrate_misfit)
+ 		return 1;
+ 
+@@ -11335,19 +11320,6 @@ static void nohz_balancer_kick(struct rq *rq)
+ 
+ 	rcu_read_lock();
+ 
+-	sd = rcu_dereference(rq->sd);
+-	if (sd) {
+-		/*
+-		 * If there's a CFS task and the current CPU has reduced
+-		 * capacity; kick the ILB to see if there's a better CPU to run
+-		 * on.
+-		 */
+-		if (rq->cfs.h_nr_running >= 1 && check_cpu_capacity(rq, sd)) {
+-			flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
+-			goto unlock;
+-		}
+-	}
+-
+ 	sd = rcu_dereference(per_cpu(sd_asym_packing, cpu));
+ 	if (sd) {
+ 		/*
+-- 
+2.53.0
+
+
+From 0a7e57375218f018aa2cbcc23172ddf74b39d4dc Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Fri, 4 Oct 2024 18:25:43 -0700
+Subject: [PATCH 22/26] sched/fair: Remove throughput optimization that keeps
+ tasks on big CPUs
+
+When the load balancer looks for the busiest group to detach tasks from, it
+deliberately ignores higher-capacity groups that aren't egregiously
+imbalanced. This is done in an attempt to improve throughput, while
+resulting in a significant hit to energy efficiency: on Tensor G4 (Pixel 9
+Pro), removing this optimization reduces energy usage by around 7%
+(400 mW -> 370 mW) for a light gaming scenario.
+
+Since this optimization doesn't provide any notable throughput improvement
+(hackbench actually performs slightly better without it), remove it to
+improve energy efficiency.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+(cherry picked from commit b53edc535233f7e6b09ad908ec380c208fe9f0a0)
+---
+ kernel/sched/fair.c | 11 -----------
+ 1 file changed, 11 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 4e352f5bf0..64cf03ec6a 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -9594,17 +9594,6 @@ static bool update_sd_pick_busiest(struct lb_env *env,
+ 		break;
+ 	}
+ 
+-	/*
+-	 * Candidate sg has no more than one task per CPU and has higher
+-	 * per-CPU capacity. Migrating tasks to less capable CPUs may harm
+-	 * throughput. Maximize throughput, power/energy consequences are not
+-	 * considered.
+-	 */
+-	if ((env->sd->flags & SD_ASYM_CPUCAPACITY) &&
+-	    (sgs->group_type <= group_fully_busy) &&
+-	    (capacity_greater(sg->sgc->min_capacity, capacity_of(env->dst_cpu))))
+-		return false;
+-
+ 	return true;
+ }
+ 
+-- 
+2.53.0
+
+
+From 7ea04f371c844053e096983b2e9552a34f1e51fa Mon Sep 17 00:00:00 2001
+From: Danny Lin <danny@kdrag0n.dev>
+Date: Wed, 15 Jul 2026 20:51:30 +0200
+Subject: [PATCH 23/26] sched/headers: add node tampering function
+
+[Inspired from: https://github.com/kdrag0n/proton_zf6/commit/bf0fa4a1c6f116b136561fdc0517fff946714cfa]
+
+Signed-off-by: chkndrp <chkndrp@gmail.com>
+(cherry picked from commit ca00406da1cfce0af4b95d639b334522cab37878)
+---
+ include/linux/sched/task.h | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/include/linux/sched/task.h b/include/linux/sched/task.h
+index cc32fabf71..8ce09d3d0e 100644
+--- a/include/linux/sched/task.h
++++ b/include/linux/sched/task.h
+@@ -232,4 +232,14 @@ static inline void android_init_dynamic_vendor_data(struct task_struct *p)
+ static inline void android_init_dynamic_vendor_data(struct task_struct *p) {}
+ #endif /* CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE */
+ 
++static inline bool task_is_booster(struct task_struct *tsk)
++{
++	char comm[TASK_COMM_LEN];
++
++	get_task_comm(comm, tsk);
++	return !strcmp(comm, "init") || 
++		   !strcmp(comm, "NodeLooperThrea") ||
++	       !strcmp(comm, "init.qcom.post_");
++}
++
+ #endif /* _LINUX_SCHED_TASK_H */
+-- 
+2.53.0
+
+
+From 702cbcdfa370c35a68427b49317868666d4cd724 Mon Sep 17 00:00:00 2001
+From: chkndrp <chkndrp@gmail.com>
+Date: Tue, 15 Sep 2026 16:55:10 +0200
+Subject: [PATCH 24/26] mm: stop booster tasks from modifying swappiness
+
+Signed-off-by: chkndrp <chkndrp@gmail.com>
+(cherry picked from commit 4ae06addf56143dd2584b32da64c9ee1fdc1db7f)
+---
+ include/linux/swap.h |  5 +++++
+ kernel/sysctl.c      |  2 +-
+ mm/vmscan.c          | 11 ++++++++++-
+ 3 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+index 4366c77be5..6a6ba4e5ec 100644
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -22,6 +22,8 @@ struct bio;
+ 
+ struct pagevec;
+ 
++struct ctl_table;
++
+ #define SWAP_FLAG_PREFER	0x8000	/* set if swap priority specified */
+ #define SWAP_FLAG_PRIO_MASK	0x7fff
+ #define SWAP_FLAG_PRIO_SHIFT	0
+@@ -446,6 +448,9 @@ extern unsigned long mem_cgroup_shrink_node(struct mem_cgroup *mem,
+ 						unsigned long *nr_scanned);
+ extern unsigned long shrink_all_memory(unsigned long nr_pages);
+ extern int vm_swappiness;
++extern int swappiness_sysctl_handler(struct ctl_table *table, int write,
++					     void *buffer, size_t *length,
++					     loff_t *ppos);
+ long remove_mapping(struct address_space *mapping, struct folio *folio);
+ 
+ extern unsigned long reclaim_pages(struct list_head *page_list);
+diff --git a/kernel/sysctl.c b/kernel/sysctl.c
+index eaa2691caf..9939148d14 100644
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -2139,7 +2139,7 @@ static struct ctl_table vm_table[] = {
+ 		.data		= &vm_swappiness,
+ 		.maxlen		= sizeof(vm_swappiness),
+ 		.mode		= 0644,
+-		.proc_handler	= proc_dointvec_minmax,
++		.proc_handler	= swappiness_sysctl_handler,
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_TWO_HUNDRED,
+ 	},
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 74a933fa00..5e74d820b4 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -196,7 +196,16 @@ struct scan_control {
+ /*
+  * From 0 .. 200.  Higher means more swappy.
+  */
+-int vm_swappiness = 60;
++int vm_swappiness = 100;
++
++int swappiness_sysctl_handler(struct ctl_table *table, int write,
++				      void *buffer, size_t *length, loff_t *ppos)
++{
++	if (write && task_is_booster(current))
++		return -EPERM;
++
++	return proc_dointvec_minmax(table, write, buffer, length, ppos);
++}
+ 
+ static void set_task_reclaim_state(struct task_struct *task,
+ 				   struct reclaim_state *rs)
+-- 
+2.53.0
+
+
+From f742f4c370f768f040ec7a3f95fe5d63a843a0be Mon Sep 17 00:00:00 2001
+From: BluedMC <bluedmc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:37:35 +1300
+Subject: [PATCH 25/26] sched: stop booster tasks from enabling schedstats
+
+From chkndrp/amethyst-kernel 5f3161f2790a (kernel/sched/core.c part only; schedstats stay
+compiled in for KMI, this keeps init/PowerHAL from switching them on).
+---
+ kernel/sched/core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 4cf55004ea..308933fa6e 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4713,7 +4713,7 @@ static int sysctl_schedstats(struct ctl_table *table, int write, void *buffer,
+ 	err = proc_dointvec_minmax(&t, write, buffer, lenp, ppos);
+ 	if (err < 0)
+ 		return err;
+-	if (write)
++	if (write && !task_is_booster(current))
+ 		set_schedstats(state);
+ 	return err;
+ }
+-- 
+2.53.0
+
+
+From 2d7168a7e4b3a1460517e5fb91cd8ab4696c9760 Mon Sep 17 00:00:00 2001
+From: BluedMC <bluedmc@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:38:04 +1300
+Subject: [PATCH 26/26] BluedMC: power-efficient workqueues by default
+ (CONFIG_WQ_POWER_EFFICIENT_DEFAULT)
+
+Lets WQ_POWER_EFFICIENT work run on an already-awake CPU instead of waking an idle one.
+---
+ arch/arm64/configs/gki_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index a3e1fbda7e..0fa855fb1d 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -843,3 +843,4 @@ CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+ CONFIG_NET_SCH_FQ_CODEL=y
+ CONFIG_NET_SCH_DEFAULT=y
+ CONFIG_DEFAULT_FQ_CODEL=y
++CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
+-- 
+2.53.0
+
