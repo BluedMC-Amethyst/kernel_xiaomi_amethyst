@@ -1,0 +1,839 @@
+From 7c29a194e25bfeca635b15b3d9ccfe47f9bf6c21 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 28 Mar 2020 13:06:28 -0700
+Subject: [PATCH] mm: Disable watermark boosting by default
+
+What watermark boosting does is preemptively fire up kswapd to free
+memory when there hasn't been an allocation failure. It does this by
+increasing kswapd's high watermark goal and then firing up kswapd. The
+reason why this causes freezes is because, with the increased high
+watermark goal, kswapd will steal memory from processes that need it in
+order to make forward progress. These processes will, in turn, try to
+allocate memory again, which will cause kswapd to steal necessary pages
+from those processes again, in a positive feedback loop known as page
+thrashing. When page thrashing occurs, your system is essentially
+livelocked until the necessary forward progress can be made to stop
+processes from trying to continuously allocate memory and trigger
+kswapd to steal it back.
+
+This problem already occurs with kswapd *without* watermark boosting,
+but it's usually only encountered on machines with a small amount of
+memory and/or a slow CPU. Watermark boosting just makes the existing
+problem worse enough to notice on higher spec'd machines.
+
+Disable watermark boosting by default since it's a total dumpster fire.
+I can't imagine why anyone would want to explicitly enable it, but the
+option is there in case someone does.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ mm/page_alloc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 157c598376..8dc5d5679a 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -472,7 +472,7 @@ compound_page_dtor * const compound_page_dtors[NR_COMPOUND_DTORS] = {
+ 
+ int min_free_kbytes = 1024;
+ int user_min_free_kbytes = -1;
+-int watermark_boost_factor __read_mostly = 15000;
++int watermark_boost_factor __read_mostly;
+ int watermark_scale_factor = 10;
+ 
+ static unsigned long nr_kernel_pages __initdata;
+-- 
+2.53.0
+
+From 36cd0eb45ecf51060badd45336dd3a37efe06d1c Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 24 Oct 2020 22:17:49 -0700
+Subject: [PATCH] mm: Disable proactive compaction by default
+
+On-demand compaction works fine assuming that you don't have a need to
+spam the page allocator nonstop for large order page allocations.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ mm/compaction.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 49f1d2a185..6df687a3f1 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2798,7 +2798,7 @@ static void compact_nodes(void)
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
+  */
+-unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++unsigned int __read_mostly sysctl_compaction_proactiveness;
+ 
+ int compaction_proactiveness_sysctl_handler(struct ctl_table *table, int write,
+ 		void *buffer, size_t *length, loff_t *ppos)
+-- 
+2.53.0
+
+From 52a4b991943afbcfe53fb82d5b5e514d297d1ac5 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Mon, 23 Sep 2024 23:26:03 -0700
+Subject: [PATCH] sched/fair: Iterate in ascending CPU order when doing idle
+ load balance
+
+On asymmetric arm64 systems, CPUs are enumerated by ascending order of
+capacity. Since the idle load balancer doesn't iterate through possible CPU
+candidates starting from the beginning of the idle CPU mask, higher
+capacity CPUs may receive tasks before qualified lower capacity CPUs. This
+results in a small hit to energy efficiency, since higher capacity CPUs are
+typically far less efficient than lower capacity CPUs.
+
+Iterate through the small CPUs first as possible load-balance destination
+CPUs, so that tasks are more likely to be migrated to the lowest capacity
+CPU that fits them, thus saving energy.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ kernel/sched/fair.c | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 64cf03ec6a..1fc888334c 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -11536,11 +11536,7 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
+ 	 */
+ 	smp_mb();
+ 
+-	/*
+-	 * Start with the next CPU after this_cpu so we will end with this_cpu and let a
+-	 * chance for other idle cpu to pull load.
+-	 */
+-	for_each_cpu_wrap(balance_cpu,  nohz.idle_cpus_mask, this_cpu+1) {
++	for_each_cpu(balance_cpu, nohz.idle_cpus_mask) {
+ 		if (!idle_cpu(balance_cpu))
+ 			continue;
+ 
+-- 
+2.53.0
+
+From dbf0378d4925b190fa359bc13492964385aaccd8 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Mon, 9 Oct 2023 15:07:32 -0700
+Subject: [PATCH] sched: Disable TTWU_QUEUE
+
+Queuing wake-ups is not measurably beneficial in any way. Disable it.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ kernel/sched/features.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 39c7777eb1..bfb53e1cfe 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -54,7 +54,7 @@ SCHED_FEAT(TTWU_QUEUE, false)
+  * Queue remote wakeups on the target CPU and process them
+  * using the scheduler IPI. Reduces rq->lock contention/bounces.
+  */
+-SCHED_FEAT(TTWU_QUEUE, true)
++SCHED_FEAT(TTWU_QUEUE, false)
+ #endif
+ 
+ /*
+-- 
+2.53.0
+
+From e1f48743f2f60a57fd77171a3e0f6e28565b5c51 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Fri, 26 May 2023 21:43:45 -0700
+Subject: [PATCH] bpf: Avoid allocating small buffers for map keys and values
+
+Most, if not all, map keys and values are rather small and can fit on the
+stack, eliminating the need to allocate them dynamically. Reserve some
+small stack buffers for them to avoid dynamic memory allocation.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ kernel/bpf/syscall.c | 164 +++++++++++++++++++++++++++++++------------
+ 1 file changed, 121 insertions(+), 43 deletions(-)
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 90ce97f34f..2331acb1cb 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1332,6 +1332,8 @@ static int map_lookup_elem(union bpf_attr *attr)
+ 	int ufd = attr->map_fd;
+ 	struct bpf_map *map;
+ 	void *key, *value;
++	u8 key_onstack[SZ_16] __aligned(sizeof(long));
++	u8 value_onstack[SZ_64] __aligned(sizeof(long));
+ 	u32 value_size;
+ 	struct fd f;
+ 	int err;
+@@ -1357,18 +1359,30 @@ static int map_lookup_elem(union bpf_attr *attr)
+ 		goto err_put;
+ 	}
+ 
+-	key = __bpf_copy_key(ukey, map->key_size);
+-	if (IS_ERR(key)) {
+-		err = PTR_ERR(key);
+-		goto err_put;
++	if (map->key_size && map->key_size <= sizeof(key_onstack)) {
++		key = key_onstack;
++		if (copy_from_user(key, ukey, map->key_size)) {
++			err = -EFAULT;
++			goto err_put;
++		}
++	} else {
++		key = __bpf_copy_key(ukey, map->key_size);
++		if (IS_ERR(key)) {
++			err = PTR_ERR(key);
++			goto err_put;
++		}
+ 	}
+ 
+ 	value_size = bpf_map_value_size(map);
+ 
+ 	err = -ENOMEM;
+-	value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
+-	if (!value)
+-		goto free_key;
++	if (value_size <= sizeof(value_onstack)) {
++		value = value_onstack;
++	} else {
++		value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
++		if (!value)
++			goto free_key;
++	}
+ 
+ 	if (map->map_type == BPF_MAP_TYPE_BLOOM_FILTER) {
+ 		if (copy_from_user(value, uvalue, value_size))
+@@ -1389,9 +1403,11 @@ static int map_lookup_elem(union bpf_attr *attr)
+ 	err = 0;
+ 
+ free_value:
+-	kvfree(value);
++	if (value != value_onstack)
++		kvfree(value);
+ free_key:
+-	kvfree(key);
++	if (key != key_onstack)
++		kvfree(key);
+ err_put:
+ 	fdput(f);
+ 	return err;
+@@ -1407,6 +1423,8 @@ static int map_update_elem(union bpf_attr *attr, bpfptr_t uattr)
+ 	int ufd = attr->map_fd;
+ 	struct bpf_map *map;
+ 	void *key, *value;
++	u8 key_onstack[SZ_16] __aligned(sizeof(long));
++	u8 value_onstack[SZ_64] __aligned(sizeof(long));
+ 	u32 value_size;
+ 	struct fd f;
+ 	int err;
+@@ -1430,24 +1448,42 @@ static int map_update_elem(union bpf_attr *attr, bpfptr_t uattr)
+ 		goto err_put;
+ 	}
+ 
+-	key = ___bpf_copy_key(ukey, map->key_size);
+-	if (IS_ERR(key)) {
+-		err = PTR_ERR(key);
+-		goto err_put;
++	if (map->key_size && map->key_size <= sizeof(key_onstack)) {
++		key = key_onstack;
++		if (copy_from_bpfptr(key, ukey, map->key_size)) {
++			err = -EFAULT;
++			goto err_put;
++		}
++	} else {
++		key = ___bpf_copy_key(ukey, map->key_size);
++		if (IS_ERR(key)) {
++			err = PTR_ERR(key);
++			goto err_put;
++		}
+ 	}
+ 
+ 	value_size = bpf_map_value_size(map);
+-	value = kvmemdup_bpfptr(uvalue, value_size);
+-	if (IS_ERR(value)) {
+-		err = PTR_ERR(value);
+-		goto free_key;
++	if (value_size <= sizeof(value_onstack)) {
++		value = value_onstack;
++		if (copy_from_bpfptr(value, uvalue, value_size)) {
++			err = -EFAULT;
++			goto free_key;
++		}
++	} else {
++		value = kvmemdup_bpfptr(uvalue, value_size);
++		if (IS_ERR(value)) {
++			err = PTR_ERR(value);
++			goto free_key;
++		}
+ 	}
+ 
+ 	err = bpf_map_update_value(map, f, key, value, attr->flags);
+ 
+-	kvfree(value);
++	if (value != value_onstack)
++		kvfree(value);
+ free_key:
+-	kvfree(key);
++	if (key != key_onstack)
++		kvfree(key);
+ err_put:
+ 	bpf_map_write_active_dec(map);
+ 	fdput(f);
+@@ -1463,6 +1499,7 @@ static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
+ 	struct bpf_map *map;
+ 	struct fd f;
+ 	void *key;
++	u8 key_onstack[SZ_16] __aligned(sizeof(long));
+ 	int err;
+ 
+ 	if (CHECK_ATTR(BPF_MAP_DELETE_ELEM))
+@@ -1478,10 +1515,18 @@ static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
+ 		goto err_put;
+ 	}
+ 
+-	key = ___bpf_copy_key(ukey, map->key_size);
+-	if (IS_ERR(key)) {
+-		err = PTR_ERR(key);
+-		goto err_put;
++	if (map->key_size && map->key_size <= sizeof(key_onstack)) {
++		key = key_onstack;
++		if (copy_from_bpfptr(key, ukey, map->key_size)) {
++			err = -EFAULT;
++			goto err_put;
++		}
++	} else {
++		key = ___bpf_copy_key(ukey, map->key_size);
++		if (IS_ERR(key)) {
++			err = PTR_ERR(key);
++			goto err_put;
++		}
+ 	}
+ 
+ 	if (bpf_map_is_dev_bound(map)) {
+@@ -1501,7 +1546,8 @@ static int map_delete_elem(union bpf_attr *attr, bpfptr_t uattr)
+ 	bpf_enable_instrumentation();
+ 	maybe_wait_bpf_programs(map);
+ out:
+-	kvfree(key);
++	if (key != key_onstack)
++		kvfree(key);
+ err_put:
+ 	bpf_map_write_active_dec(map);
+ 	fdput(f);
+@@ -1518,6 +1564,8 @@ static int map_get_next_key(union bpf_attr *attr)
+ 	int ufd = attr->map_fd;
+ 	struct bpf_map *map;
+ 	void *key, *next_key;
++	u8 key_onstack[SZ_16] __aligned(sizeof(long));
++	u8 next_key_onstack[SZ_64] __aligned(sizeof(long));
+ 	struct fd f;
+ 	int err;
+ 
+@@ -1534,19 +1582,31 @@ static int map_get_next_key(union bpf_attr *attr)
+ 	}
+ 
+ 	if (ukey) {
+-		key = __bpf_copy_key(ukey, map->key_size);
+-		if (IS_ERR(key)) {
+-			err = PTR_ERR(key);
+-			goto err_put;
++		if (map->key_size && map->key_size <= sizeof(key_onstack)) {
++			key = key_onstack;
++			if (copy_from_user(key, ukey, map->key_size)) {
++				err = -EFAULT;
++				goto err_put;
++			}
++		} else {
++			key = __bpf_copy_key(ukey, map->key_size);
++			if (IS_ERR(key)) {
++				err = PTR_ERR(key);
++				goto err_put;
++			}
+ 		}
+ 	} else {
+ 		key = NULL;
+ 	}
+ 
+ 	err = -ENOMEM;
+-	next_key = kvmalloc(map->key_size, GFP_USER);
+-	if (!next_key)
+-		goto free_key;
++	if (map->key_size <= sizeof(next_key_onstack)) {
++		next_key = next_key_onstack;
++	} else {
++		next_key = kvmalloc(map->key_size, GFP_USER);
++		if (!next_key)
++			goto free_key;
++	}
+ 
+ 	if (bpf_map_is_dev_bound(map)) {
+ 		err = bpf_map_offload_get_next_key(map, key, next_key);
+@@ -1567,9 +1627,11 @@ static int map_get_next_key(union bpf_attr *attr)
+ 	err = 0;
+ 
+ free_next_key:
+-	kvfree(next_key);
++	if (next_key != next_key_onstack)
++		kvfree(next_key);
+ free_key:
+-	kvfree(key);
++	if (key != key_onstack)
++		kvfree(key);
+ err_put:
+ 	fdput(f);
+ 	return err;
+@@ -1799,6 +1861,8 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
+ 	int ufd = attr->map_fd;
+ 	struct bpf_map *map;
+ 	void *key, *value;
++	u8 key_onstack[SZ_16] __aligned(sizeof(long));
++	u8 value_onstack[SZ_64] __aligned(sizeof(long));
+ 	u32 value_size;
+ 	struct fd f;
+ 	int err;
+@@ -1833,18 +1897,30 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
+ 		goto err_put;
+ 	}
+ 
+-	key = __bpf_copy_key(ukey, map->key_size);
+-	if (IS_ERR(key)) {
+-		err = PTR_ERR(key);
+-		goto err_put;
++	if (map->key_size && map->key_size <= sizeof(key_onstack)) {
++		key = key_onstack;
++		if (copy_from_user(key, ukey, map->key_size)) {
++			err = -EFAULT;
++			goto err_put;
++		}
++	} else {
++		key = __bpf_copy_key(ukey, map->key_size);
++		if (IS_ERR(key)) {
++			err = PTR_ERR(key);
++			goto err_put;
++		}
+ 	}
+ 
+ 	value_size = bpf_map_value_size(map);
+ 
+-	err = -ENOMEM;
+-	value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
+-	if (!value)
+-		goto free_key;
++	if (value_size <= sizeof(value_onstack)) {
++		value = value_onstack;
++	} else {
++		err = -ENOMEM;
++		value = kvmalloc(value_size, GFP_USER | __GFP_NOWARN);
++		if (!value)
++			goto free_key;
++	}
+ 
+ 	err = -ENOTSUPP;
+ 	if (map->map_type == BPF_MAP_TYPE_QUEUE ||
+@@ -1874,9 +1950,11 @@ static int map_lookup_and_delete_elem(union bpf_attr *attr)
+ 	err = 0;
+ 
+ free_value:
+-	kvfree(value);
++	if (value != value_onstack)
++		kvfree(value);
+ free_key:
+-	kvfree(key);
++	if (key != key_onstack)
++		kvfree(key);
+ err_put:
+ 	bpf_map_write_active_dec(map);
+ 	fdput(f);
+-- 
+2.53.0
+
+From ab9ecacbe29788ead80c0aab8f4f383a18e4e3ca Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 26 Dec 2020 13:19:35 -0800
+Subject: [PATCH] mbcache: Speed up cache entry creation
+
+In order to prevent redundant entry creation by racing against itself,
+mb_cache_entry_create scans through a large hash-list of all current
+entries in order to see if another allocation for the requested new
+entry has been made. Furthermore, it allocates memory for a new entry
+before scanning through this hash-list, which results in that allocated
+memory being discarded when the requested new entry is already present.
+This happens more than half the time.
+
+Speed up cache entry creation by keeping a small linked list of
+requested new entries in progress, and scanning through that first
+instead of the large hash-list. Additionally, don't bother allocating
+memory for a new entry until it's known that the allocated memory will
+be used.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ fs/mbcache.c | 86 ++++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 60 insertions(+), 26 deletions(-)
+
+diff --git a/fs/mbcache.c b/fs/mbcache.c
+index 2a4b8b549e..d4fa65a4d5 100644
+--- a/fs/mbcache.c
++++ b/fs/mbcache.c
+@@ -27,7 +27,7 @@
+ 
+ struct mb_cache {
+ 	/* Hash table of entries */
+-	struct hlist_bl_head	*c_hash;
++	struct mb_bucket	*c_bucket;
+ 	/* log2 of hash table size */
+ 	int			c_bucket_bits;
+ 	/* Maximum entries in cache to avoid degrading hash too much */
+@@ -42,6 +42,17 @@ struct mb_cache {
+ 	struct work_struct	c_shrink_work;
+ };
+ 
++struct mb_bucket {
++	struct hlist_bl_head hash;
++	struct list_head req_list;
++};
++
++struct mb_cache_req {
++	struct list_head lnode;
++	u32 e_key;
++	u64 e_value;
++};
++
+ static struct kmem_cache *mb_entry_cache;
+ 
+ static unsigned long mb_cache_shrink(struct mb_cache *cache,
+@@ -50,7 +61,7 @@ static unsigned long mb_cache_shrink(struct mb_cache *cache,
+ static inline struct hlist_bl_head *mb_cache_entry_head(struct mb_cache *cache,
+ 							u32 key)
+ {
+-	return &cache->c_hash[hash_32(key, cache->c_bucket_bits)];
++	return &cache->c_bucket[hash_32(key, cache->c_bucket_bits)].hash;
+ }
+ 
+ /*
+@@ -77,6 +88,11 @@ int mb_cache_entry_create(struct mb_cache *cache, gfp_t mask, u32 key,
+ 	struct mb_cache_entry *entry, *dup;
+ 	struct hlist_bl_node *dup_node;
+ 	struct hlist_bl_head *head;
++	struct mb_cache_req *tmp_req, req = {
++		.e_key = key,
++		.e_value = value
++	};
++	struct mb_bucket *bucket;
+ 
+ 	/* Schedule background reclaim if there are too many entries */
+ 	if (cache->c_entry_count >= cache->c_max_entries)
+@@ -85,11 +101,32 @@ int mb_cache_entry_create(struct mb_cache *cache, gfp_t mask, u32 key,
+ 	if (cache->c_entry_count >= 2*cache->c_max_entries)
+ 		mb_cache_shrink(cache, SYNC_SHRINK_BATCH);
+ 
++	bucket = &cache->c_bucket[hash_32(key, cache->c_bucket_bits)];
++	head = &bucket->hash;
++	hlist_bl_lock(head);
++	list_for_each_entry(tmp_req, &bucket->req_list, lnode) {
++		if (tmp_req->e_key == key && tmp_req->e_value == value) {
++			hlist_bl_unlock(head);
++			return -EBUSY;
++		}
++	}
++	hlist_bl_for_each_entry(dup, dup_node, head, e_hash_list) {
++		if (dup->e_key == key && dup->e_value == value) {
++			hlist_bl_unlock(head);
++			return -EBUSY;
++		}
++	}
++	list_add(&req.lnode, &bucket->req_list);
++	hlist_bl_unlock(head);
++
+ 	entry = kmem_cache_alloc(mb_entry_cache, mask);
+-	if (!entry)
++	if (!entry) {
++		hlist_bl_lock(head);
++		list_del(&req.lnode);
++		hlist_bl_unlock(head);
+ 		return -ENOMEM;
++	}
+ 
+-	INIT_LIST_HEAD(&entry->e_list);
+ 	/*
+ 	 * We create entry with two references. One reference is kept by the
+ 	 * hash table, the other reference is used to protect us from
+@@ -97,21 +134,16 @@ int mb_cache_entry_create(struct mb_cache *cache, gfp_t mask, u32 key,
+ 	 * avoids nesting of cache->c_list_lock into hash table bit locks which
+ 	 * is problematic for RT.
+ 	 */
+-	atomic_set(&entry->e_refcnt, 2);
+-	entry->e_key = key;
+-	entry->e_value = value;
+-	entry->e_flags = 0;
+-	if (reusable)
+-		set_bit(MBE_REUSABLE_B, &entry->e_flags);
+-	head = mb_cache_entry_head(cache, key);
++	*entry = (typeof(*entry)){
++		.e_list = LIST_HEAD_INIT(entry->e_list),
++		.e_refcnt = ATOMIC_INIT(2),
++		.e_key = key,
++		.e_value = value,
++		.e_flags = reusable ? MBE_REUSABLE_B : 0
++	};
++
+ 	hlist_bl_lock(head);
+-	hlist_bl_for_each_entry(dup, dup_node, head, e_hash_list) {
+-		if (dup->e_key == key && dup->e_value == value) {
+-			hlist_bl_unlock(head);
+-			kmem_cache_free(mb_entry_cache, entry);
+-			return -EBUSY;
+-		}
+-	}
++	list_del(&req.lnode);
+ 	hlist_bl_add_head(&entry->e_hash_list, head);
+ 	hlist_bl_unlock(head);
+ 	spin_lock(&cache->c_list_lock);
+@@ -367,21 +399,23 @@ struct mb_cache *mb_cache_create(int bucket_bits)
+ 	cache->c_max_entries = bucket_count << 4;
+ 	INIT_LIST_HEAD(&cache->c_list);
+ 	spin_lock_init(&cache->c_list_lock);
+-	cache->c_hash = kmalloc_array(bucket_count,
+-				      sizeof(struct hlist_bl_head),
+-				      GFP_KERNEL);
+-	if (!cache->c_hash) {
++	cache->c_bucket = kmalloc_array(bucket_count,
++					sizeof(*cache->c_bucket),
++					GFP_KERNEL);
++	if (!cache->c_bucket) {
+ 		kfree(cache);
+ 		goto err_out;
+ 	}
+-	for (i = 0; i < bucket_count; i++)
+-		INIT_HLIST_BL_HEAD(&cache->c_hash[i]);
++	for (i = 0; i < bucket_count; i++) {
++		INIT_HLIST_BL_HEAD(&cache->c_bucket[i].hash);
++		INIT_LIST_HEAD(&cache->c_bucket[i].req_list);
++	}
+ 
+ 	cache->c_shrink.count_objects = mb_cache_count;
+ 	cache->c_shrink.scan_objects = mb_cache_scan;
+ 	cache->c_shrink.seeks = DEFAULT_SEEKS;
+ 	if (register_shrinker(&cache->c_shrink, "mbcache-shrinker")) {
+-		kfree(cache->c_hash);
++		kfree(cache->c_bucket);
+ 		kfree(cache);
+ 		goto err_out;
+ 	}
+@@ -417,7 +451,7 @@ void mb_cache_destroy(struct mb_cache *cache)
+ 		WARN_ON(atomic_read(&entry->e_refcnt) != 1);
+ 		mb_cache_entry_put(cache, entry);
+ 	}
+-	kfree(cache->c_hash);
++	kfree(cache->c_bucket);
+ 	kfree(cache);
+ }
+ EXPORT_SYMBOL(mb_cache_destroy);
+-- 
+2.53.0
+
+From 49d1b88e42733b78ab329a3e7948547b7ba7a177 Mon Sep 17 00:00:00 2001
+From: Sultan Alsawaf <sultan@kerneltoast.com>
+Date: Sat, 18 Nov 2023 15:19:37 -0800
+Subject: [PATCH] arm64: lse: Always use LSE atomic instructions
+
+Since we are compiling for a single chipset that is known to support LSE,
+the system_uses_lse_atomics() static branch can be eliminated entirely.
+
+Therefore, make system_uses_lse_atomics() always true to always use LSE
+atomics, and update ARM64_LSE_ATOMIC_INSN() users to get rid of the extra
+nops used for alternatives patching at runtime.
+
+This reduces generated code size by removing LL/SC atomics, which improves
+instruction cache footprint.
+
+Signed-off-by: Sultan Alsawaf <sultan@kerneltoast.com>
+---
+ arch/arm64/include/asm/cmpxchg.h           | 10 +---------
+ arch/arm64/include/asm/lse.h               | 11 ++++-------
+ arch/arm64/include/asm/percpu.h            | 16 ++--------------
+ arch/arm64/include/asm/processor.h         |  4 +---
+ arch/arm64/kvm/hyp/include/nvhe/spinlock.h | 16 ++--------------
+ 5 files changed, 10 insertions(+), 47 deletions(-)
+
+diff --git a/arch/arm64/include/asm/cmpxchg.h b/arch/arm64/include/asm/cmpxchg.h
+index 497acf134d..c43d20c78e 100644
+--- a/arch/arm64/include/asm/cmpxchg.h
++++ b/arch/arm64/include/asm/cmpxchg.h
+@@ -25,16 +25,8 @@ static inline u##sz __xchg_case_##name##sz(u##sz x, volatile void *ptr)		\
+ 	unsigned long tmp;							\
+ 										\
+ 	asm volatile(ARM64_LSE_ATOMIC_INSN(					\
+-	/* LL/SC */								\
+-	"	prfm	pstl1strm, %2\n"					\
+-	"1:	ld" #acq "xr" #sfx "\t%" #w "0, %2\n"				\
+-	"	st" #rel "xr" #sfx "\t%w1, %" #w "3, %2\n"			\
+-	"	cbnz	%w1, 1b\n"						\
+-	"	" #mb,								\
+ 	/* LSE atomics */							\
+-	"	swp" #acq_lse #rel #sfx "\t%" #w "3, %" #w "0, %2\n"		\
+-		__nops(3)							\
+-	"	" #nop_lse)							\
++	"	swp" #acq_lse #rel #sfx "\t%" #w "3, %" #w "0, %2\n")		\
+ 	: "=&r" (ret), "=&r" (tmp), "+Q" (*(u##sz *)ptr)			\
+ 	: "r" (x)								\
+ 	: cl);									\
+diff --git a/arch/arm64/include/asm/lse.h b/arch/arm64/include/asm/lse.h
+index c39a5e3e26..70ae8f762e 100644
+--- a/arch/arm64/include/asm/lse.h
++++ b/arch/arm64/include/asm/lse.h
+@@ -16,10 +16,8 @@
+ #include <asm/atomic_lse.h>
+ #include <asm/cpucaps.h>
+ 
+-static __always_inline bool system_uses_lse_atomics(void)
+-{
+-	return alternative_has_feature_likely(ARM64_HAS_LSE_ATOMICS);
+-}
++/* Always use LSE atomics */
++#define system_uses_lse_atomics() true
+ 
+ #define __lse_ll_sc_body(op, ...)					\
+ ({									\
+@@ -28,9 +26,8 @@ static __always_inline bool system_uses_lse_atomics(void)
+ 		__ll_sc_##op(__VA_ARGS__);				\
+ })
+ 
+-/* In-line patching at runtime */
+-#define ARM64_LSE_ATOMIC_INSN(llsc, lse)				\
+-	ALTERNATIVE(llsc, __LSE_PREAMBLE lse, ARM64_HAS_LSE_ATOMICS)
++/* Always use LSE atomics */
++#define ARM64_LSE_ATOMIC_INSN(lse)		__LSE_PREAMBLE lse
+ 
+ #else	/* CONFIG_ARM64_LSE_ATOMICS */
+ 
+diff --git a/arch/arm64/include/asm/percpu.h b/arch/arm64/include/asm/percpu.h
+index b9ba19dbdb..f925fe32f4 100644
+--- a/arch/arm64/include/asm/percpu.h
++++ b/arch/arm64/include/asm/percpu.h
+@@ -71,14 +71,8 @@ __percpu_##name##_case_##sz(void *ptr, unsigned long val)		\
+ 	u##sz tmp;							\
+ 									\
+ 	asm volatile (ARM64_LSE_ATOMIC_INSN(				\
+-	/* LL/SC */							\
+-	"1:	ldxr" #sfx "\t%" #w "[tmp], %[ptr]\n"			\
+-		#op_llsc "\t%" #w "[tmp], %" #w "[tmp], %" #w "[val]\n"	\
+-	"	stxr" #sfx "\t%w[loop], %" #w "[tmp], %[ptr]\n"		\
+-	"	cbnz	%w[loop], 1b",					\
+ 	/* LSE atomics */						\
+-		#op_lse "\t%" #w "[val], %[ptr]\n"			\
+-		__nops(3))						\
++		#op_lse "\t%" #w "[val], %[ptr]\n")			\
+ 	: [loop] "=&r" (loop), [tmp] "=&r" (tmp),			\
+ 	  [ptr] "+Q"(*(u##sz *)ptr)					\
+ 	: [val] "r" ((u##sz)(val)));					\
+@@ -92,15 +86,9 @@ __percpu_##name##_return_case_##sz(void *ptr, unsigned long val)	\
+ 	u##sz ret;							\
+ 									\
+ 	asm volatile (ARM64_LSE_ATOMIC_INSN(				\
+-	/* LL/SC */							\
+-	"1:	ldxr" #sfx "\t%" #w "[ret], %[ptr]\n"			\
+-		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"	\
+-	"	stxr" #sfx "\t%w[loop], %" #w "[ret], %[ptr]\n"		\
+-	"	cbnz	%w[loop], 1b",					\
+ 	/* LSE atomics */						\
+ 		#op_lse "\t%" #w "[val], %" #w "[ret], %[ptr]\n"	\
+-		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n"	\
+-		__nops(2))						\
++		#op_llsc "\t%" #w "[ret], %" #w "[ret], %" #w "[val]\n")\
+ 	: [loop] "=&r" (loop), [ret] "=&r" (ret),			\
+ 	  [ptr] "+Q"(*(u##sz *)ptr)					\
+ 	: [val] "r" ((u##sz)(val)));					\
+diff --git a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
+index 14e6187b0c..6f65303a96 100644
+--- a/arch/arm64/include/asm/processor.h
++++ b/arch/arm64/include/asm/processor.h
+@@ -358,9 +358,7 @@ static inline void prefetchw(const void *ptr)
+ #define ARCH_HAS_SPINLOCK_PREFETCH
+ static inline void spin_lock_prefetch(const void *ptr)
+ {
+-	asm volatile(ARM64_LSE_ATOMIC_INSN(
+-		     "prfm pstl1strm, %a0",
+-		     "nop") : : "p" (ptr));
++	/* No prefetch for LSE atomics */
+ }
+ 
+ extern unsigned long __ro_after_init signal_minsigstksz; /* sigframe size */
+diff --git a/arch/arm64/kvm/hyp/include/nvhe/spinlock.h b/arch/arm64/kvm/hyp/include/nvhe/spinlock.h
+index 7c7ea8c554..f1c743a525 100644
+--- a/arch/arm64/kvm/hyp/include/nvhe/spinlock.h
++++ b/arch/arm64/kvm/hyp/include/nvhe/spinlock.h
+@@ -49,16 +49,9 @@ static inline void hyp_spin_lock(hyp_spinlock_t *lock)
+ 	asm volatile(
+ 	/* Atomically increment the next ticket. */
+ 	ARM64_LSE_ATOMIC_INSN(
+-	/* LL/SC */
+-"	prfm	pstl1strm, %3\n"
+-"1:	ldaxr	%w0, %3\n"
+-"	add	%w1, %w0, #(1 << 16)\n"
+-"	stxr	%w2, %w1, %3\n"
+-"	cbnz	%w2, 1b\n",
+ 	/* LSE atomics */
+ "	mov	%w2, #(1 << 16)\n"
+-"	ldadda	%w2, %w0, %3\n"
+-	__nops(3))
++"	ldadda	%w2, %w0, %3\n")
+ 
+ 	/* Did we get the lock? */
+ "	eor	%w1, %w0, %w0, ror #16\n"
+@@ -85,14 +78,9 @@ static inline void hyp_spin_unlock(hyp_spinlock_t *lock)
+ 
+ 	asm volatile(
+ 	ARM64_LSE_ATOMIC_INSN(
+-	/* LL/SC */
+-	"	ldrh	%w1, %0\n"
+-	"	add	%w1, %w1, #1\n"
+-	"	stlrh	%w1, %0",
+ 	/* LSE atomics */
+ 	"	mov	%w1, #1\n"
+-	"	staddlh	%w1, %0\n"
+-	__nops(1))
++	"	staddlh	%w1, %0\n")
+ 	: "=Q" (lock->owner), "=&r" (tmp)
+ 	:
+ 	: "memory");
+-- 
+2.53.0
+
+From 0b7fec47340b636e47a7f4b1089dc0fc372483cc Mon Sep 17 00:00:00 2001
+From: Allan Zhang <bluekyeet@bluedmc.xyz>
+Date: Sun, 29 Nov 2026 14:09:20 +1300
+Subject: [PATCH] BluedMC: skip filesystem sync when entering suspend
+ (CONFIG_SUSPEND_SKIP_SYNC)
+
+Android suspends and resumes many times a minute; syncing every time wakes
+storage and delays suspend. Userspace and f2fs already sync on their own.
+Idea from kdrag0n (via RealKing kernel).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/configs/gki_defconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+index 0fa855fb1d..dc2b58a25e 100644
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -69,6 +69,7 @@ CONFIG_UNWIND_PATCH_PAC_INTO_SCS=y
+ CONFIG_CMDLINE="console=ttynull stack_depot_disable=on cgroup_disable=pressure kasan.page_alloc.sample=10 kasan.stacktrace=off kvm-arm.mode=protected bootconfig ioremap_guard"
+ CONFIG_CMDLINE_EXTEND=y
+ # CONFIG_DMI is not set
++CONFIG_SUSPEND_SKIP_SYNC=y
+ CONFIG_HIBERNATION=y
+ CONFIG_PM_USERSPACE_AUTOSLEEP=y
+ CONFIG_PM_WAKELOCKS=y
+-- 
+2.53.0
+

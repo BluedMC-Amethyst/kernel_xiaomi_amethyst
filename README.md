@@ -46,6 +46,14 @@ Opt-in variants (separate zips, experimental):
 About `-mtune`: the AOSP clang 17 that the 6.1 manifest pins has no Cortex-A720 model, so TechAmethyst's `-mtune=cortex-a720` was silently dropped. BluedMC v1.1 tuned for the A710 instead. Since v1.2, BluedMC builds with clang 18, which does have the A720 model. This only changes instruction scheduling, not the instruction set.
 
 ## Changelog
+**v1.6**
+- **Less background memory work:** watermark boosting and proactive compaction off by default (kswapd/kcompactd wake less)
+- Idle load balancing checks the little cores first; remote wake-ups without an IPI (`TTWU_QUEUE` off, the cores share the DSU L3)
+- Fewer small allocations in BPF map syscalls and mbcache; always-on LSE atomics
+- No filesystem sync before every suspend (`CONFIG_SUSPEND_SKIP_SYNC`)
+- **New AutoFDO profile:** 18 recordings on v1.2–v1.6 (was 8)
+- Source: `patches/v1.6-sched-mm-power.patch` (8 commits, Sultan Alsawaf's Pixel kernel and kdrag0n), applied after the v1.5 patch
+
 **v1.5**
 - **Scheduler and idle tweaks** from Sultan Alsawaf (via chkndrp's amethyst kernel): tasks no longer get pushed to big cores without need, zero migration cost to use the shared DynamIQ cache, leaner idle loop and wake-up path, PELT utilisation fixes
 - **Fewer small allocations** in hot paths (SELinux contexts, kernfs writes, prctl, DRM bridge) and quieter binder logging
@@ -132,7 +140,7 @@ git -C $TOP/common fetch --depth 1 https://android.googlesource.com/kernel/commo
 git -C $TOP/common checkout -B kernel FETCH_HEAD
 git -C $TOP/common am $PWD/patches/base-6.1.176-techamethyst-susfs.patch $PWD/patches/revert-drm-valid-clones-check.patch
 BMC_VER=v1.4 scripts/bluedmc_features.sh all     # brand misc net cifs ntsync bbg bbrv3 perf opt lz4 clang18 clang20 ksun fqcodel autofdo
-git -C $TOP/common am $PWD/patches/v1.5-sched-mm-power.patch && BMC_VER=v1.5 scripts/bluedmc_features.sh version   # v1.5
+git -C $TOP/common am $PWD/patches/v1.5-sched-mm-power.patch $PWD/patches/v1.6-sched-mm-power.patch && BMC_VER=v1.6 scripts/bluedmc_features.sh version   # v1.5/v1.6
 scripts/bluedmc_features.sh sukisu                # optional: SukiSU variant on a separate branch
 ```
 Needs `scripts/build.sh setup_clang18 setup_clang20` first. Build and gate after each stage when changing things.
